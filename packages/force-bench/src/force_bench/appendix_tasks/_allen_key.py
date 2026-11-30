@@ -926,6 +926,27 @@ def run(mode: str):
     thread = ThreadModel(rig.solver, model, j_z, j_scr, float(q0),
                          LOOSE_PRELOAD0 if mode == "loosen" else 0.0)
     rig.solver = thread
+    seat_notify_flag = None
+    if seat_finger_ke_scale > 1.0:
+        from newton import ModelFlags
+        if not hasattr(ModelFlags, "JOINT_DOF_PROPERTIES"):
+            raise RuntimeError(
+                "Newton ModelFlags.JOINT_DOF_PROPERTIES is required for "
+                "runtime finger stiffness updates")
+        notify_model_changed = getattr(
+            rig.solver, "notify_model_changed", None)
+        if not callable(notify_model_changed):
+            raise RuntimeError(
+                "active solver does not provide callable notify_model_changed")
+        seat_notify_flag = ModelFlags.JOINT_DOF_PROPERTIES
+        # Validate the installed Newton/solver interface before the 52 s
+        # rollout. No model write is needed: notify the initialized gains.
+        notify_model_changed(seat_notify_flag)
+        print(
+            f"[AK_SEAT_GRIP_INIT] newton={getattr(newton, '__version__', 'unknown')} "
+            f"base_ke={finger_ke_base.tolist()} "
+            f"target_scale={seat_finger_ke_scale:.3f} "
+            "notify=ModelFlags.JOINT_DOF_PROPERTIES status=ok", flush=True)
     # State-only policy QA definition.  Thresholds are references to the
     # existing constants; full success remains with verdict(), whose probe and
     # torque evidence cannot be inferred from a final policy state.
@@ -1008,6 +1029,7 @@ def run(mode: str):
               psi_seat=None, tau_pk=0.0, unw_ok=0,
               grip_stable_frames=0, grip_lost_frames=0, grasp_ref=None,
               lift_preload=False, seat_finger_ke_scale=1.0,
+              seat_finger_ke_dirty=False,
               seat_trim_requested=0.0, seat_trim_actual=0.0,
               seat_trim_floor_saturated=False)
     if in_hand:
@@ -1183,14 +1205,16 @@ def run(mode: str):
         if effective != current:
             gains = model.joint_target_ke.numpy()
             gains[7:9] = finger_ke_base * effective
+            # Mark before either operation: if assign or notify raises, the
+            # outer finally must still attempt an exact baseline restore.
+            st["seat_finger_ke_dirty"] = True
             model.joint_target_ke.assign(gains)
-            # SolverMuJoCo snapshots actuator topology, but synchronizes
-            # runtime gain/bias values from the Newton model on this notify.
-            # ThreadModel delegates this call to its wrapped live solver.
-            from newton.solvers import SolverNotifyFlags
-            rig.solver.notify_model_changed(
-                SolverNotifyFlags.JOINT_DOF_PROPERTIES)
+            # Newton 1.5 synchronizes MuJoCo Warp actuator gain/bias from the
+            # finalized Newton model through ModelFlags notification.
+            rig.solver.notify_model_changed(seat_notify_flag)
             st["seat_finger_ke_scale"] = effective
+            if effective == 1.0:
+                st["seat_finger_ke_dirty"] = False
         if active and int(round(t * rig.fps)) % max(
                 1, int(round(rig.fps / 5))) == 0:
             effective_ke = finger_ke_base * float(st["seat_finger_ke_scale"])
@@ -1206,15 +1230,16 @@ def run(mode: str):
 
     def restore_seat_finger_stiffness():
         """Restore exact finalized gains on every abnormal/early exit."""
-        if seat_finger_ke_scale == 1.0 or st["seat_finger_ke_scale"] == 1.0:
+        if seat_finger_ke_scale == 1.0 or not st["seat_finger_ke_dirty"]:
             return
         gains = model.joint_target_ke.numpy()
         gains[7:9] = finger_ke_base
         model.joint_target_ke.assign(gains)
-        from newton.solvers import SolverNotifyFlags
-        rig.solver.notify_model_changed(
-            SolverNotifyFlags.JOINT_DOF_PROPERTIES)
+        rig.solver.notify_model_changed(seat_notify_flag)
         st["seat_finger_ke_scale"] = 1.0
+        # Clear only after both the model write and live-solver notification
+        # have completed successfully.
+        st["seat_finger_ke_dirty"] = False
 
     def grip_cmd():
         """Finger target: F_CLOSE_DOF plus a slow admittance trim that only
