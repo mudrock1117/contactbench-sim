@@ -198,6 +198,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 
 import numpy as np
 import trimesh
@@ -745,6 +746,54 @@ def _R_of_q(q):
                      [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
 
 
+def _R_of_q_batch(q):
+    """Vectorized counterpart of _R_of_q for xyzw quaternions."""
+    q = np.asarray(q, dtype=float)
+    x, y, z, w = np.moveaxis(q, -1, 0)
+    R = np.empty(q.shape[:-1] + (3, 3), dtype=float)
+    R[..., 0, 0] = 1 - 2 * (y*y + z*z)
+    R[..., 0, 1] = 2 * (x*y - z*w)
+    R[..., 0, 2] = 2 * (x*z + y*w)
+    R[..., 1, 0] = 2 * (x*y + z*w)
+    R[..., 1, 1] = 1 - 2 * (x*x + z*z)
+    R[..., 1, 2] = 2 * (y*z - x*w)
+    R[..., 2, 0] = 2 * (x*z - y*w)
+    R[..., 2, 1] = 2 * (y*z + x*w)
+    R[..., 2, 2] = 1 - 2 * (x*x + y*y)
+    return R
+
+
+def sat_overlap_batch(Ra, ca, ha, Rb, cb, hb):
+    """Vectorized SAT with the scalar function's axis order and early exit."""
+    Ra, ca, Rb, cb = map(np.asarray, (Ra, ca, Rb, cb))
+    ha, hb = np.asarray(ha), np.asarray(hb)
+    axes = [Ra[..., :, i] for i in range(3)]
+    axes.extend(Rb[..., :, i] for i in range(3))
+    valid = [np.ones(len(Ra), dtype=bool) for _ in range(6)]
+    for i in range(3):
+        for j in range(3):
+            cross = np.cross(Ra[..., :, i], Rb[..., :, j])
+            norm = np.linalg.norm(cross, axis=-1)
+            ok = norm > 1e-6
+            axis = np.zeros_like(cross)
+            axis[ok] = cross[ok] / norm[ok, None]
+            axes.append(axis)
+            valid.append(ok)
+    L = np.stack(axes, axis=1)
+    valid = np.stack(valid, axis=1)
+    d = cb - ca
+    ra = np.einsum("fki,fij->fkj", L, Ra)
+    rb = np.einsum("fki,fij->fkj", L, Rb)
+    overlap = (np.einsum("fki,i->fk", np.abs(ra), ha)
+               + np.einsum("fki,i->fk", np.abs(rb), hb)
+               - np.abs(np.einsum("fki,fi->fk", L, d)))
+    overlap[~valid] = np.inf
+    separated = overlap < 0.0
+    first = np.argmax(separated, axis=1)
+    any_separated = separated.any(axis=1)
+    return np.where(any_separated, overlap[np.arange(len(overlap)), first],
+                    overlap.min(axis=1))
+
 def sat_overlap(Ra, ca, ha, Rb, cb, hb) -> float:
     """Penetration depth of two oriented boxes (separating-axis test over the
     15 axes; < 0 = separated by that much)."""
@@ -765,9 +814,9 @@ def sat_overlap(Ra, ca, ha, Rb, cb, hb) -> float:
     return best
 
 
-def pad_key_overlap(states_npz, box_c, box_h):
-    """Per-frame SAT overlap (m) of each fingertip pad box with the key's leg
-    box: the pad<->key penetration the pinch realises."""
+
+def pad_key_overlap_reference(states_npz, box_c, box_h):
+    """Historical per-frame implementation retained for benchmark parity."""
     d = np.load(states_npz, allow_pickle=True)
     lab = [str(x) for x in d["body_labels"]]
     bq = d["body_q"]
@@ -779,8 +828,45 @@ def pad_key_overlap(states_npz, box_c, box_h):
         ck = bq[f, ik, :3] + Rk @ box_c
         for s, fi in enumerate(fl):
             Rf = _R_of_q(bq[f, fi, 3:])
-            out[f, s] = sat_overlap(Rf, bq[f, fi, :3] + Rf @ PAD_BOX_C, PAD_BOX_H, Rk, ck, box_h)
+            out[f, s] = sat_overlap(
+                Rf, bq[f, fi, :3] + Rf @ PAD_BOX_C, PAD_BOX_H,
+                Rk, ck, box_h)
     return np.asarray(d["t"], float), out
+
+
+def pad_key_overlap(states_npz, box_c, box_h, *, states=None):
+    """Vectorized all-frame fingertip-pad versus key-leg SAT.
+
+    states may be (t, body_labels, body_q) from an existing RolloutQA
+    to avoid reopening and decompressing rollout_states.npz.
+    """
+    if states is None:
+        with np.load(states_npz, allow_pickle=True) as d:
+            t = np.asarray(d["t"], float)
+            labels = [str(x) for x in d["body_labels"]]
+            bq = np.asarray(d["body_q"])
+    else:
+        t, labels, bq = states
+        t = np.asarray(t, float)
+        labels = [str(x) for x in labels]
+        bq = np.asarray(bq)
+    ik = labels.index("allen_key")
+    finger_indices = [
+        labels.index("fr3/fr3_leftfinger"),
+        labels.index("fr3/fr3_rightfinger"),
+    ]
+    key_pose = bq[:, ik]
+    Rk = _R_of_q_batch(key_pose[:, 3:])
+    ck = key_pose[:, :3] + np.einsum("fij,j->fi", Rk, box_c)
+    out = np.empty((len(t), 2), dtype=float)
+    for side, fi in enumerate(finger_indices):
+        finger_pose = bq[:, fi]
+        Rf = _R_of_q_batch(finger_pose[:, 3:])
+        cf = (finger_pose[:, :3]
+              + np.einsum("fij,j->fi", Rf, PAD_BOX_C))
+        out[:, side] = sat_overlap_batch(
+            Rf, cf, PAD_BOX_H, Rk, ck, box_h)
+    return t, out
 
 
 # ── the rollout ─────────────────────────────────────────────────────────
@@ -1827,7 +1913,11 @@ TITLE = {"tighten": "Tighten screw with Allen key", "loosen": "Loosen screw with
 def verdict(rig, mode, name, paths, log, st, h, weight, q0):
     """appendix_qa.json: the appendix criterion item by item, plus the user's
     additions (picked up from the table, put back on the table)."""
+    qa_total_start = time.perf_counter()
+    stage_start = time.perf_counter()
     qa = rig.qa(paths)
+    print(f"[QA_TIMING] stage=qa_init elapsed_s={time.perf_counter()-stage_start:.3f}",
+          flush=True)
     L = {k: np.array([r[k] for r in log]) for k in log[0]}
     t = L["t"]
     ts = st["t_start"]
@@ -2065,11 +2155,10 @@ def verdict(rig, mode, name, paths, log, st, h, weight, q0):
     rel_c = qa.report["checks"]["released_and_clear"]
     rel_c["pass"] = bool(rel_c["pass"] and moved >= 0.050)
     crit["released_and_clear"] = rel_c
-    d = np.load(rig.out_dir / "rollout_states.npz", allow_pickle=True)
-    labels = list(d["body_labels"])
+    labels = qa.labels
     arm_ix = [i for i, l in enumerate(labels) if str(l).startswith("fr3/")]
-    m = d["t"] >= ts.get("still", t_end) + T_STILL_SETTLE
-    v_arm = float(np.linalg.norm(np.diff(d["body_q"][m][:, arm_ix, :3], axis=0),
+    m = qa.t >= ts.get("still", t_end) + T_STILL_SETTLE
+    v_arm = float(np.linalg.norm(np.diff(qa.body_q[m][:, arm_ix, :3], axis=0),
                                  axis=-1).max()) * rig.fps if m.sum() > 1 else 0.0
     crit["robot_stopped"] = {"pass": bool(v_arm < 0.005),
                              "max_link_speed_final_window_mm_s": round(v_arm / MM, 3),
@@ -2121,19 +2210,32 @@ def verdict(rig, mode, name, paths, log, st, h, weight, q0):
     rec_pts = rv[(np.abs(rv[:, 0]) < 0.0045) & (np.abs(rv[:, 1]) < 0.0045)
                  & (rv[:, 2] > (RECESS_FLOOR_Z - HEAD_CROP_Z) - 0.0042 - 0.001)]
     # the key end vs the recess, both ways, below the cam-out interference
+    stage_start = time.perf_counter()
     qa.check_penetration(
         [("allen_key", tip_loc, "screw", scr_loc),
          ("screw", trimesh.Trimesh(vertices=rec_pts, process=False), "allen_key", key_loc)],
         tol=0.0005, n_samples=240)
+    print(f"[QA_TIMING] stage=mesh_penetration elapsed_s="
+          f"{time.perf_counter()-stage_start:.3f}", flush=True)
     for stem in ("block_top", "block_bottom"):
+        stage_start = time.perf_counter()
         tm, c = rig.meshes[stem]
-        HP.pen_static_fast(qa, "allen_key", key_loc, tm, c, f"allen_key->{stem}", tol=0.0010)
+        HP.pen_static_fast(
+            qa, "allen_key", key_loc, tm, c,
+            f"allen_key->{stem}", tol=0.0010)
+        print(f"[QA_TIMING] stage=static_{stem} elapsed_s="
+              f"{time.perf_counter()-stage_start:.3f}", flush=True)
     pen = qa.report["checks"]["penetration"]
     zmin = float((L["low_z"] - Z0).min())
     pen["pairs"]["allen_key->table_top"] = {"min_vertex_z_above_top_mm": round(zmin / MM, 3),
                                            "pass": bool(zmin > -0.0010)}
     # the pinch: fingertip pad boxes vs the key's leg box, every frame
-    t_s, ov = pad_key_overlap(rig.out_dir / "rollout_states.npz", h["box_c"], h["box_h"])
+    stage_start = time.perf_counter()
+    t_s, ov = pad_key_overlap(
+        rig.out_dir / "rollout_states.npz", h["box_c"], h["box_h"],
+        states=(qa.t, qa.labels, qa.body_q))
+    print(f"[QA_TIMING] stage=pad_key_overlap elapsed_s="
+          f"{time.perf_counter()-stage_start:.3f}", flush=True)
     pad_tol = 0.00075
     for s, nm in enumerate(("fr3_leftfinger_pad->key_leg", "fr3_rightfinger_pad->key_leg")):
         j = int(np.argmax(ov[:, s]))
@@ -2145,10 +2247,17 @@ def verdict(rig, mode, name, paths, log, st, h, weight, q0):
                    "needs), key <-> block halves and table top at 1.0 mm, fingertip pads <-> "
                    "the key's leg box at 0.75 mm (SAT depth, every frame)")
     pen["pass"] = bool(all(v.get("pass", True) for v in pen["pairs"].values()))
-    qa.check_envelope(["allen_key", "screw"], [-0.25, -0.25, Z0 - 0.01], [0.35, 0.45, Z0 + 0.40])
+    stage_start = time.perf_counter()
+    qa.check_envelope(
+        ["allen_key", "screw"],
+        [-0.25, -0.25, Z0 - 0.01],
+        [0.35, 0.45, Z0 + 0.40])
+    print(f"[QA_TIMING] stage=envelope elapsed_s="
+          f"{time.perf_counter()-stage_start:.3f}", flush=True)
     for k_, c_ in crit.items():
         qa.report["checks"][k_] = c_
     qa.report["pass"] = all(c.get("pass", True) for c in qa.report["checks"].values())
+    report_start = time.perf_counter()
     report = rig.finish(qa)
     changes = [
         ("starts with a free Allen key between the pads in operating pose; returns to table" if h["in_hand"] else
@@ -2175,8 +2284,14 @@ def verdict(rig, mode, name, paths, log, st, h, weight, q0):
         "visual only: the whole screw is drawn (the collider is its head); kit colours "
         "(yellow block, grey screw, black key)",
     ]
-    return save_appendix_verdict(rig, task=TITLE[mode],
-                                 source="new task (no suite counterpart); thread model after "
-                                        "appendix_tasks/_screwdriver_table.py",
-                                 spec=SPEC[mode], criteria=crit, physics_qa=report,
-                                 changes=changes)
+    result = save_appendix_verdict(
+        rig, task=TITLE[mode],
+        source="new task (no suite counterpart); thread model after "
+               "appendix_tasks/_screwdriver_table.py",
+        spec=SPEC[mode], criteria=crit, physics_qa=report,
+        changes=changes)
+    print(f"[QA_TIMING] stage=report_write elapsed_s="
+          f"{time.perf_counter()-report_start:.3f}", flush=True)
+    print(f"[QA_TIMING] stage=total elapsed_s="
+          f"{time.perf_counter()-qa_total_start:.3f}", flush=True)
+    return result

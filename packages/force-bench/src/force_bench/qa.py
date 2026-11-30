@@ -15,6 +15,32 @@ import warp as wp
 import newton
 
 
+def _rotation_matrices_xyzw(q):
+    """Vectorized xyzw quaternion-to-matrix conversion used by geometric QA."""
+    q = np.asarray(q, dtype=float)
+    x, y, z, w = np.moveaxis(q, -1, 0)
+    R = np.empty(q.shape[:-1] + (3, 3), dtype=float)
+    R[..., 0, 0] = 1.0 - 2.0 * (y * y + z * z)
+    R[..., 0, 1] = 2.0 * (x * y - z * w)
+    R[..., 0, 2] = 2.0 * (x * z + y * w)
+    R[..., 1, 0] = 2.0 * (x * y + z * w)
+    R[..., 1, 1] = 1.0 - 2.0 * (x * x + z * z)
+    R[..., 1, 2] = 2.0 * (y * z - x * w)
+    R[..., 2, 0] = 2.0 * (x * z - y * w)
+    R[..., 2, 1] = 2.0 * (y * z + x * w)
+    R[..., 2, 2] = 1.0 - 2.0 * (x * x + y * y)
+    return R
+
+
+def _sample_vertices(vertices):
+    """Preserve the historical 800-point sample and RandomState(0) semantics."""
+    vertices = np.asarray(vertices)
+    if len(vertices) > 800:
+        vertices = vertices[
+            np.random.RandomState(0).choice(len(vertices), 800, replace=False)]
+    return vertices
+
+
 class RolloutQA:
     """Post-hoc checks on a recorded rollout.
 
@@ -24,11 +50,13 @@ class RolloutQA:
     """
 
     def __init__(self, states_npz: str | Path):
-        d = np.load(states_npz, allow_pickle=True)
-        self.t = d["t"]
-        self.body_q = d["body_q"]      # (T, nbody, 7)
-        self.body_qd = d["body_qd"]    # (T, nbody, 6)
-        self.labels = list(d["body_labels"])
+        # Materialize each required array once and close the compressed NPZ
+        # immediately; downstream Allen-key QA reuses these arrays.
+        with np.load(states_npz, allow_pickle=True) as d:
+            self.t = np.asarray(d["t"])
+            self.body_q = np.asarray(d["body_q"])      # (T, nbody, 7)
+            self.body_qd = np.asarray(d["body_qd"])    # (T, nbody, 6)
+            self.labels = list(d["body_labels"])
         self.report: dict = {"checks": {}, "pass": True}
 
     def _idx(self, label: str) -> int:
@@ -77,54 +105,95 @@ class RolloutQA:
         self.report["checks"]["workspace_envelope"] = {"pass": ok, "violations": bad}
         self.report["pass"] &= ok
 
+    def _penetration_inputs(self, la, ma, lb, mb, n_samples):
+        frames = np.linspace(0, len(self.t) - 1, n_samples).astype(int)
+        ia, ib = self._idx(la), self._idx(lb)
+        qa = self.body_q[frames, ia]
+        qb = self.body_q[frames, ib]
+        Ra = _rotation_matrices_xyzw(qa[:, 3:])
+        Rb = _rotation_matrices_xyzw(qb[:, 3:])
+        relative_R = np.einsum("fji,fjk->fik", Rb, Ra)
+        relative_p = np.einsum("fji,fj->fi", Rb, qa[:, :3] - qb[:, :3])
+        vertices = _sample_vertices(ma.vertices)
+        points = (np.einsum("fij,vj->fvi", relative_R, vertices)
+                  + relative_p[:, None, :])
+        return frames, points
+
+    def _record_penetration(self, results, tol):
+        ok = all(r["pass"] for r in results.values())
+        self.report["checks"]["penetration"] = {
+            "pass": ok, "tolerance_mm": tol * 1000, "pairs": results,
+        }
+        self.report["pass"] &= ok
+
     def check_penetration(
         self,
         pairs: list[tuple[str, trimesh.Trimesh, str, trimesh.Trimesh]],
         tol: float = 0.0015,
         n_samples: int = 24,
     ):
-        """pairs: (labelA, meshA_local, labelB, meshB_local) — meshes in body frame.
+        """Batch-equivalent vertex penetration query in target-local coordinates.
 
-        Measures max depth of A's vertices inside B (via signed distance) on
-        sampled frames. tol = allowed depth (solver contact slop), meters.
+        Sampling, ordering and signed-distance semantics match the historical
+        implementation. A target-local AABB prefilter is exact for an inside
+        test: a point outside a closed mesh's bounds cannot be inside it.
+        One ProximityQuery and one signed-distance call are used per pair.
         """
         results = {}
+        for pair_i, (la, ma, lb, mb) in enumerate(pairs, 1):
+            print(f"[QA_PROGRESS] penetration pair={la}->{lb} "
+                  f"index={pair_i}/{len(pairs)} frames={n_samples}", flush=True)
+            frames, points = self._penetration_inputs(
+                la, ma, lb, mb, n_samples)
+            lo, hi = np.asarray(mb.bounds[0]), np.asarray(mb.bounds[1])
+            candidates = ((points >= lo) & (points <= hi)).all(axis=2)
+            flat_depth = np.zeros(points.shape[:2], dtype=float)
+            if candidates.any():
+                pq = trimesh.proximity.ProximityQuery(mb)
+                flat_depth[candidates] = pq.signed_distance(points[candidates])
+            frame_depth = flat_depth.max(axis=1) if points.shape[1] else np.zeros(len(frames))
+            j = int(np.argmax(frame_depth)) if len(frame_depth) else 0
+            worst = float(frame_depth[j]) if len(frame_depth) else 0.0
+            results[f"{la}->{lb}"] = {
+                "max_depth_mm": round(worst * 1000, 3),
+                "at_t": float(self.t[frames[j]]) if worst > 0.0 else None,
+                "pass": bool(worst < tol),
+            }
+        self._record_penetration(results, tol)
+
+    def check_penetration_reference(
+        self,
+        pairs: list[tuple[str, trimesh.Trimesh, str, trimesh.Trimesh]],
+        tol: float = 0.0015,
+        n_samples: int = 24,
+    ):
+        """Historical per-frame implementation retained for offline comparison."""
+        results = {}
         frames = np.linspace(0, len(self.t) - 1, n_samples).astype(int)
-        worst_all = 0.0
         for la, ma, lb, mb in pairs:
             ia, ib = self._idx(la), self._idx(lb)
-            worst = 0.0
-            worst_t = None
+            worst, worst_t = 0.0, None
             pq_b = trimesh.proximity.ProximityQuery(mb)
-            va = ma.vertices
-            if len(va) > 800:
-                va = va[np.random.RandomState(0).choice(len(va), 800, replace=False)]
+            va = _sample_vertices(ma.vertices)
+            va_h = np.hstack([va, np.ones((len(va), 1))])
             for f in frames:
-                qa_ = self.body_q[f, ia]
-                qb_ = self.body_q[f, ib]
+                qa_, qb_ = self.body_q[f, ia], self.body_q[f, ib]
                 Ta = trimesh.transformations.quaternion_matrix(
                     [qa_[6], qa_[3], qa_[4], qa_[5]])
                 Ta[:3, 3] = qa_[:3]
                 Tb = trimesh.transformations.quaternion_matrix(
                     [qb_[6], qb_[3], qb_[4], qb_[5]])
                 Tb[:3, 3] = qb_[:3]
-                # A's vertices in B's frame
-                pts = (np.linalg.inv(Tb) @ Ta @ np.hstack(
-                    [va, np.ones((len(va), 1))]).T).T[:, :3]
-                sd = pq_b.signed_distance(pts)  # positive = inside
+                points = (np.linalg.inv(Tb) @ Ta @ va_h.T).T[:, :3]
+                sd = pq_b.signed_distance(points)
                 depth = float(sd.max()) if len(sd) else 0.0
                 if depth > worst:
                     worst, worst_t = depth, float(self.t[f])
             results[f"{la}->{lb}"] = {
-                "max_depth_mm": round(worst * 1000, 3), "at_t": worst_t,
-                "pass": bool(worst < tol),
+                "max_depth_mm": round(worst * 1000, 3),
+                "at_t": worst_t, "pass": bool(worst < tol),
             }
-            worst_all = max(worst_all, worst)
-        ok = all(r["pass"] for r in results.values())
-        self.report["checks"]["penetration"] = {
-            "pass": ok, "tolerance_mm": tol * 1000, "pairs": results,
-        }
-        self.report["pass"] &= ok
+        self._record_penetration(results, tol)
 
     def check_penetration_static(self, body_label: str, body_local: trimesh.Trimesh,
                                  static_tm: trimesh.Trimesh, static_center,
