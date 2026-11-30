@@ -1146,10 +1146,10 @@ def run(mode: str):
         st["G_log"].append(np.round(Gn[:3, 3] / MM, 2).tolist())
         print(f"   in-hand pose re-measured: TCP in K moved {np.round(d, 2)} mm")
 
-    def press_servo(fz, target=PRESS_N, rate=0.5e-5):
+    def press_servo(fz, target=PRESS_N, rate=0.5e-5, limits=PRESS_LIM):
         err = target - fz
         if abs(err) > 0.3:
-            st["press"] = float(np.clip(st["press"] + rate * np.sign(err), *PRESS_LIM))
+            st["press"] = float(np.clip(st["press"] + rate * np.sign(err), *limits))
 
     def set_preload(tau):
         st["preload"] = float(tau)
@@ -1401,14 +1401,19 @@ def run(mode: str):
             # floor it is bounded against follows the head down its thread
             fz = last_vec("key_screw")[2]
             seat_press = PRESS_N
+            press_limits = PRESS_LIM
             if in_hand and GS.GS_ON and mode == "tighten" and st["seated"]:
                 seat_press = float(os.environ.get("AK_GS_SEAT_PRESS_N", "0.5"))
                 if not 0.5 <= seat_press <= 1.5:
                     raise ValueError("AK_GS_SEAT_PRESS_N must be in [0.5, 1.5]")
-            press_servo(fz, seat_press)
+                seat_press_max_mm = float(os.environ.get("AK_GS_SEAT_PRESS_MAX_MM", "0.4"))
+                if not 0.4 <= seat_press_max_mm <= 0.8:
+                    raise ValueError("AK_GS_SEAT_PRESS_MAX_MM must be in [0.4, 0.8]")
+                press_limits = (PRESS_LIM[0], seat_press_max_mm * MM)
+            press_servo(fz, seat_press, limits=press_limits)
             if in_hand and GS.GS_ON and mode == "tighten" and st["seated"] and int(round(t * rig.fps)) % 20 == 0:
-                saturated = any(abs(st["press"] - lim) < 1e-9 for lim in PRESS_LIM)
-                print(f"[AK_SEAT_PRESS] target={seat_press:.2f}N actual={fz:.2f}N pads={last('padL'):.2f}/{last('padR'):.2f}N torque={drive_tau()*1000:.2f}mNm press_mm={st['press']/MM:.3f} saturated={saturated}", flush=True)
+                saturated = any(abs(st["press"] - lim) < 1e-9 for lim in press_limits)
+                print(f"[AK_SEAT_PRESS] target={seat_press:.2f}N actual={fz:.2f}N pads={last('padL'):.2f}/{last('padR'):.2f}N torque={drive_tau()*1000:.2f}mNm press_mm={st['press']/MM:.3f} press_max_mm={press_limits[1]/MM:.3f} saturated={saturated}", flush=True)
             sub = st["turn_sub"]
             tau_now = drive_tau()
             st["tau_pk"] = max(st["tau_pk"], tau_now)
@@ -1456,6 +1461,9 @@ def run(mode: str):
             # stroke's sense -- lifting a wound-up key drags on the recess
             # walls and slips it in the pinch (reviewer, round 1: 28.6 mN.m
             # at the start of the extraction, 6.7 N on the walls)
+            # Seating may use a larger axial compensation bound.  Return to
+            # the original bound before unwinding so extraction never inherits it.
+            st["press"] = float(np.clip(st["press"], *PRESS_LIM))
             fz = last_vec("key_screw")[2]
             press_servo(fz, PRESS_UNWIND_N)
             tau_dir = drive_tau_dir()
