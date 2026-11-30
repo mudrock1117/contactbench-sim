@@ -895,6 +895,17 @@ def run(mode: str):
                                   fps=rig.fps, fov_deg=float(CAM_FOV),
                                   cam2_pos=cam2_p, cam2_target=cam2_t)
     model = rig.model
+    seat_finger_ke_scale = float(os.environ.get(
+        "AK_GS_SEAT_FINGER_KE_SCALE", "1.0"))
+    if not 1.0 <= seat_finger_ke_scale <= 1.25:
+        raise ValueError("AK_GS_SEAT_FINGER_KE_SCALE must be in [1.0, 1.25]")
+    # The FR3 is authored first, so its finger drives are dofs 7 and 8.
+    # Read the finalized model -- not the builder -- because GS_FINGER_KE may
+    # have overridden the authored gains in GelSightRig.finalize().
+    finger_ke_base = np.asarray(model.joint_target_ke.numpy()[7:9],
+                                dtype=float).copy()
+    if not np.all(np.isfinite(finger_ke_base)) or np.any(finger_ke_base <= 0.0):
+        raise RuntimeError("initialized finger stiffness must be finite and positive")
     # kit colours (after the recorder's studio palette): yellow block, grey
     # screw, black key
     sc = model.shape_color.numpy()
@@ -996,7 +1007,9 @@ def run(mode: str):
               ins_depth=[], G_log=[], strokes=[], unwinds=[], turn_sub="run", t_sub=0.0,
               psi_seat=None, tau_pk=0.0, unw_ok=0,
               grip_stable_frames=0, grip_lost_frames=0, grasp_ref=None,
-              lift_preload=False)
+              lift_preload=False, seat_finger_ke_scale=1.0,
+              seat_trim_requested=0.0, seat_trim_actual=0.0,
+              seat_trim_floor_saturated=False)
     if in_hand:
         st.update(ph="hold", t_start={"hold": 0.0}, G=h["G_start"].copy(),
                   f=f_start, trim=f_start-F_CLOSE_DOF, t_starts=[("hold", 0.0)])
@@ -1155,6 +1168,54 @@ def run(mode: str):
         st["preload"] = float(tau)
         thread.set_preload(tau, screw_qz()[0])
 
+    def update_seat_finger_stiffness(t):
+        """Ramp finalized finger-drive gains and notify the live MuJoCo solver."""
+        if seat_finger_ke_scale == 1.0:
+            return
+        active = (in_hand and GS.GS_ON and mode == "tighten"
+                  and st["seated"] and st["ph"] in ("turn", "seat_hold"))
+        target = seat_finger_ke_scale if active else 1.0
+        current = float(st["seat_finger_ke_scale"])
+        # A full 1.0 -> configured-scale transition takes about 0.2 s.
+        max_step = (seat_finger_ke_scale - 1.0) / max(
+            1, int(round(0.2 * rig.fps)))
+        effective = current + float(np.clip(target - current, -max_step, max_step))
+        if effective != current:
+            gains = model.joint_target_ke.numpy()
+            gains[7:9] = finger_ke_base * effective
+            model.joint_target_ke.assign(gains)
+            # SolverMuJoCo snapshots actuator topology, but synchronizes
+            # runtime gain/bias values from the Newton model on this notify.
+            # ThreadModel delegates this call to its wrapped live solver.
+            from newton.solvers import SolverNotifyFlags
+            rig.solver.notify_model_changed(
+                SolverNotifyFlags.JOINT_DOF_PROPERTIES)
+            st["seat_finger_ke_scale"] = effective
+        if active and int(round(t * rig.fps)) % max(
+                1, int(round(rig.fps / 5))) == 0:
+            effective_ke = finger_ke_base * float(st["seat_finger_ke_scale"])
+            print(
+                f"[AK_SEAT_GRIP] phase={st['ph']} "
+                f"base_ke={finger_ke_base.tolist()} "
+                f"effective_ke={effective_ke.tolist()} "
+                f"pads={last('padL'):.3f}/{last('padR'):.3f}N "
+                f"trim_request_mm={st['seat_trim_requested']/MM:+.3f} "
+                f"trim_actual_mm={st['seat_trim_actual']/MM:+.3f} "
+                f"floor_saturated={st['seat_trim_floor_saturated']} "
+                f"torque={drive_tau()*1000:.2f}mNm", flush=True)
+
+    def restore_seat_finger_stiffness():
+        """Restore exact finalized gains on every abnormal/early exit."""
+        if seat_finger_ke_scale == 1.0 or st["seat_finger_ke_scale"] == 1.0:
+            return
+        gains = model.joint_target_ke.numpy()
+        gains[7:9] = finger_ke_base
+        model.joint_target_ke.assign(gains)
+        from newton.solvers import SolverNotifyFlags
+        rig.solver.notify_model_changed(
+            SolverNotifyFlags.JOINT_DOF_PROPERTIES)
+        st["seat_finger_ke_scale"] = 1.0
+
     def grip_cmd():
         """Finger target: F_CLOSE_DOF plus a slow admittance trim that only
         acts when the mean pad force leaves GRIP_BAND (GelSight readiness)."""
@@ -1186,6 +1247,8 @@ def run(mode: str):
                       f"trim_mm={st['trim']/MM:.3f} stable_frames={st['grip_stable_frames']} "
                       f"lift_preload={st['lift_preload']} conflict={conflict}", flush=True)
             st["grip_diag_conflict"] = conflict
+        st["seat_trim_requested"] = float(st["trim"])
+        st["seat_trim_floor_saturated"] = False
         if GS.GS_ON:
             gap = 0.2 * MM if in_hand and mode == "tighten" and band == (10.0, 12.0) else GS_MIN_FACE_GAP
             if in_hand and mode == "tighten" and band == (10.0, 12.0):
@@ -1194,7 +1257,11 @@ def run(mode: str):
                     raise ValueError("AK_GS_SEAT_GAP_MM must be in [0.0, 0.2]")
                 gap = seat_gap * MM
             floor = PAD_FACE_OFF + GS.finger_offset() + 0.5 * gap
-            st["trim"] = max(st["trim"], floor - F_CLOSE_DOF)
+            floor_trim = floor - F_CLOSE_DOF
+            st["trim"] = max(st["trim"], floor_trim)
+            st["seat_trim_floor_saturated"] = bool(
+                st["seat_trim_requested"] < floor_trim - 1.0e-12)
+        st["seat_trim_actual"] = float(st["trim"])
         return F_CLOSE_DOF + st["trim"]
 
     def end_stroke(t, q):
@@ -1615,6 +1682,7 @@ def run(mode: str):
             f_cmd = grip_cmd()
         if st["ph"] in ("retreat", "still", "probe"):
             f_cmd = F_OPEN_DOF
+        update_seat_finger_stiffness(t)
 
         # seat bookkeeping and the preload model
         if mode == "tighten" and st["seated"] and st["ph"] in ("turn", "seat_hold"):
@@ -1686,19 +1754,22 @@ def run(mode: str):
                 "seat_preload_mNm": round(thread.preload * 1000, 2)}
 
     try:
-        rec = rig.run(T_BUDGET, control, extra)
-    except _GraspFailure as error:
-        report = grasp_check_report()
-        report.update(status="failed", reason=str(error), stable_hold=False)
-        print("GRASP_CHECK " + json.dumps(report), flush=True)
-        return report
-    except StopRun:
-        if grasp_check:
+        try:
+            rec = rig.run(T_BUDGET, control, extra)
+        except _GraspFailure as error:
             report = grasp_check_report()
+            report.update(status="failed", reason=str(error), stable_hold=False)
             print("GRASP_CHECK " + json.dumps(report), flush=True)
             return report
-        rec = rig.rec
-        print(f"[{name}] rollout ended at t={len(rec.times) / rig.fps:.2f}s (phase {st['ph']})")
+        except StopRun:
+            if grasp_check:
+                report = grasp_check_report()
+                print("GRASP_CHECK " + json.dumps(report), flush=True)
+                return report
+            rec = rig.rec
+            print(f"[{name}] rollout ended at t={len(rec.times) / rig.fps:.2f}s (phase {st['ph']})")
+    finally:
+        restore_seat_finger_stiffness()
     paths = rec.save("rollout", force_keys=["padL_N", "padR_N", "key_screw_N",
                                             "drive_torque_mNm", "probe_torque_mNm"])
     print("saved:", paths)
