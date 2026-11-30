@@ -51,6 +51,7 @@ geometry, the joint tracker and the "is it hung" test.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 

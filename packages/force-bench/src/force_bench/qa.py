@@ -197,7 +197,7 @@ class RolloutQA:
                     la, ma, lb, mb, n_samples)
                 query = WarpMeshDistance(
                     mb, device=self.qa_device, stats=stats)
-                distances = query.query(points.reshape(-1)).reshape(
+                distances = query.query(points.reshape(-1, 3)).reshape(
                     points.shape[:2])
                 frame_depth = np.maximum(distances, 0.0).max(axis=1)
                 index = int(np.argmax(frame_depth))
