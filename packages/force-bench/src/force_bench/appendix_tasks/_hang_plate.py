@@ -490,7 +490,14 @@ def pierce(plate: Plate, bq_row, polyline) -> tuple[float, float]:
 
 def pen_static_fast(qa, body_label, body_local, static_tm, static_center,
                     pair_name, tol=0.0015, n_samples=24):
-    """Batch the historical exact-AABB static penetration query."""
+    """Dispatch static penetration to reference, CPU batch, or Warp CUDA."""
+    backend = getattr(qa, "qa_backend", os.environ.get(
+        "TB_QA_BACKEND", "cpu_fast"))
+    if backend == "reference":
+        print(f"[QA_PROGRESS] backend=reference pair={pair_name}", flush=True)
+        return qa.check_penetration_static(
+            body_label, body_local, static_tm, static_center,
+            pair_name, tol, n_samples)
     static_local = static_tm.copy()
     center = np.asarray(static_center)
     static_local.apply_translation(-center)
@@ -509,8 +516,28 @@ def pen_static_fast(qa, body_label, body_local, static_tm, static_center,
     print(f"[QA_PROGRESS] static pair={pair_name} frames={n_samples} "
           f"candidates={int(candidates.sum())}", flush=True)
     if candidates.any():
-        pq = trimesh.proximity.ProximityQuery(static_local)
-        depth[candidates] = pq.signed_distance(points[candidates])
+        if backend == "warp_cuda":
+            try:
+                from force_bench.qa_gpu import (
+                    WarpMeshDistance, WarpQAStats, validate_target_mesh)
+                validate_target_mesh(static_local, pair_name)
+                stats = getattr(qa, "qa_gpu_stats", None) or WarpQAStats()
+                query = WarpMeshDistance(
+                    static_local, device=getattr(qa, "qa_device", "cuda:0"),
+                    stats=stats)
+                depth[candidates] = query.query(points[candidates])
+                qa.qa_gpu_stats = stats
+            except Exception as error:
+                if not getattr(qa, "qa_gpu_fallback", True):
+                    raise
+                print(f"[QA_FALLBACK] pair={pair_name} reason={error}",
+                      flush=True)
+                return qa.check_penetration_static(
+                    body_label, body_local, static_tm, static_center,
+                    pair_name, tol, n_samples)
+        else:
+            pq = trimesh.proximity.ProximityQuery(static_local)
+            depth[candidates] = pq.signed_distance(points[candidates])
     frame_depth = depth.max(axis=1) if points.shape[1] else np.zeros(len(frames))
     j = int(np.argmax(frame_depth)) if len(frame_depth) else 0
     worst = float(frame_depth[j]) if len(frame_depth) else 0.0
@@ -526,6 +553,10 @@ def pen_static_fast(qa, body_label, body_local, static_tm, static_center,
 
 def _R_batch_xyzw(q):
     q = np.asarray(q, dtype=float)
+    norm = np.linalg.norm(q, axis=-1, keepdims=True)
+    if np.any(norm <= np.finfo(float).eps):
+        raise ValueError("zero-length quaternion in rollout")
+    q = q / norm
     x, y, z, w = np.moveaxis(q, -1, 0)
     R = np.empty(q.shape[:-1] + (3, 3), dtype=float)
     R[..., 0, 0] = 1 - 2 * (y*y + z*z)

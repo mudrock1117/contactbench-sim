@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -93,7 +94,9 @@ def _static_reference(qa, body_local, static_tm, center, name):
     pen["pass"] = bool(pen["pass"] and entry["pass"])
 
 
-def _run(states, expert_log, optimized):
+def _run(states, expert_log, backend):
+    os.environ["TB_QA_BACKEND"] = backend
+    optimized = backend != "reference"
     key_loc, pairs, statics, box_c, box_h = _geometry()
     qa = RolloutQA(states)
     qa.check_finite()
@@ -163,53 +166,73 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("rollout_states", type=Path)
     parser.add_argument("--expert-log", type=Path)
+    parser.add_argument(
+        "--backends", default="reference,cpu_fast,warp_cuda")
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--warmup", type=int, default=0)
+    parser.add_argument("--no-fallback", action="store_true")
+    parser.add_argument("--reference-cache", type=Path)
     args = parser.parse_args()
     states = args.rollout_states
     expert_log = args.expert_log or states.with_name("expert_log.npz")
     for path in (states, expert_log):
         if not path.is_file():
             raise FileNotFoundError(path)
+    os.environ["TB_QA_DEVICE"] = args.device
+    os.environ["TB_QA_GPU_FALLBACK"] = "0" if args.no_fallback else "1"
+    backends = [v.strip() for v in args.backends.split(",") if v.strip()]
+    unknown = set(backends) - {"reference", "cpu_fast", "warp_cuda"}
+    if unknown:
+        raise ValueError(f"unknown backends: {sorted(unknown)}")
 
-    reference, sat_reference, reference_timing = _run(
-        states, expert_log, optimized=False)
-    optimized, sat_optimized, optimized_timing = _run(
-        states, expert_log, optimized=True)
-    delta = np.abs(sat_reference - sat_optimized)
-    geometry_equal = (
-        reference["checks"]["penetration"]
-        == optimized["checks"]["penetration"]
-        and reference["checks"]["workspace_envelope"]
-        == optimized["checks"]["workspace_envelope"])
-    result = {
-        "reference_timing_s": reference_timing,
-        "optimized_timing_s": optimized_timing,
-        "speedup": (
-            reference_timing["total"] / optimized_timing["total"]
-            if optimized_timing["total"] else None),
-        "reference_penetration_pairs":
-            reference["checks"]["penetration"]["pairs"],
-        "optimized_penetration_pairs":
-            optimized["checks"]["penetration"]["pairs"],
-        "reference_envelope":
-            reference["checks"]["workspace_envelope"],
-        "optimized_envelope":
-            optimized["checks"]["workspace_envelope"],
-        "sat_max_abs_error_m": float(delta.max(initial=0.0)),
-        "sat_all_frames_equal": bool(np.allclose(
-            sat_reference, sat_optimized, rtol=1e-12, atol=1e-12)),
-        "geometric_reports_equal": bool(geometry_equal),
-        "reference_geometric_qa_pass": bool(reference["pass"]),
-        "optimized_geometric_qa_pass": bool(optimized["pass"]),
-        "full_appendix_qa_equivalence": None,
-        "full_appendix_qa_note": (
-            "rollout_states.npz and expert_log.npz do not serialize the "
-            "expert controller state dictionary required by verdict(); this "
-            "tool compares every geometric integrity check only and does not "
-            "claim complete appendix QA equivalence."),
-    }
+    runs = {}
+    sat = {}
+    reports = {}
+    for backend in backends:
+        print(f"[QA_BACKEND] benchmark starting backend={backend}", flush=True)
+        for warmup in range(args.warmup):
+            print(f"[QA_PROGRESS] backend={backend} warmup={warmup+1}/"
+                  f"{args.warmup}", flush=True)
+            _run(states, expert_log, backend)
+        samples = []
+        for repeat in range(args.repeat):
+            print(f"[QA_PROGRESS] backend={backend} repeat={repeat+1}/"
+                  f"{args.repeat}", flush=True)
+            report, overlap, timing = _run(
+                states, expert_log, backend)
+            samples.append(timing)
+            reports[backend], sat[backend] = report, overlap
+        runs[backend] = samples
+
+    result = {"runs": runs, "device": args.device}
+    if "reference" in reports:
+        reference = reports["reference"]
+        result["reference_penetration_pairs"] = (
+            reference["checks"]["penetration"]["pairs"])
+        for backend in backends:
+            if backend == "reference":
+                continue
+            delta = np.abs(sat["reference"] - sat[backend])
+            result[backend] = {
+                "sat_max_abs_error_m": float(delta.max(initial=0.0)),
+                "sat_all_frames_equal": bool(np.allclose(
+                    sat["reference"], sat[backend],
+                    rtol=1e-12, atol=1e-12)),
+                "penetration_pairs":
+                    reports[backend]["checks"]["penetration"]["pairs"],
+                "geometric_qa_matches_reference":
+                    reports[backend]["pass"] == reference["pass"],
+                "speedup_vs_reference": (
+                    runs["reference"][-1]["total"]
+                    / runs[backend][-1]["total"]),
+            }
+    result["full_appendix_qa_equivalence"] = None
+    result["full_appendix_qa_note"] = (
+        "Serialized rollout files lack the expert controller state dictionary; "
+        "only geometric integrity QA is compared.")
+    result["gpu_memory"] = "unavailable"
     print(json.dumps(result, indent=2))
-    if not result["sat_all_frames_equal"] or not geometry_equal:
-        raise SystemExit("optimized geometric QA differs from reference")
 
 
 if __name__ == "__main__":

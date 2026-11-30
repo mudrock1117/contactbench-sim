@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from pathlib import Path
 
 import numpy as np
@@ -18,6 +19,10 @@ import newton
 def _rotation_matrices_xyzw(q):
     """Vectorized xyzw quaternion-to-matrix conversion used by geometric QA."""
     q = np.asarray(q, dtype=float)
+    norm = np.linalg.norm(q, axis=-1, keepdims=True)
+    if np.any(norm <= np.finfo(float).eps):
+        raise ValueError("zero-length quaternion in rollout")
+    q = q / norm
     x, y, z, w = np.moveaxis(q, -1, 0)
     R = np.empty(q.shape[:-1] + (3, 3), dtype=float)
     R[..., 0, 0] = 1.0 - 2.0 * (y * y + z * z)
@@ -58,6 +63,13 @@ class RolloutQA:
             self.body_qd = np.asarray(d["body_qd"])    # (T, nbody, 6)
             self.labels = list(d["body_labels"])
         self.report: dict = {"checks": {}, "pass": True}
+        self.qa_backend = os.environ.get("TB_QA_BACKEND", "cpu_fast")
+        if self.qa_backend not in ("reference", "cpu_fast", "warp_cuda"):
+            raise ValueError(
+                "TB_QA_BACKEND must be reference, cpu_fast, or warp_cuda")
+        self.qa_device = os.environ.get("TB_QA_DEVICE", "cuda:0")
+        self.qa_gpu_fallback = os.environ.get("TB_QA_GPU_FALLBACK", "1") != "0"
+        self.qa_gpu_stats = None
 
     def _idx(self, label: str) -> int:
         return self.labels.index(label)
@@ -139,6 +151,12 @@ class RolloutQA:
         test: a point outside a closed mesh's bounds cannot be inside it.
         One ProximityQuery and one signed-distance call are used per pair.
         """
+        if self.qa_backend == "reference":
+            print("[QA_BACKEND] requested=reference actual=reference", flush=True)
+            return self.check_penetration_reference(pairs, tol, n_samples)
+        if self.qa_backend == "warp_cuda":
+            return self._check_penetration_warp(pairs, tol, n_samples)
+        print("[QA_BACKEND] requested=cpu_fast actual=cpu_fast", flush=True)
         results = {}
         for pair_i, (la, ma, lb, mb) in enumerate(pairs, 1):
             print(f"[QA_PROGRESS] penetration pair={la}->{lb} "
@@ -159,6 +177,81 @@ class RolloutQA:
                 "at_t": float(self.t[frames[j]]) if worst > 0.0 else None,
                 "pass": bool(worst < tol),
             }
+        self._record_penetration(results, tol)
+
+    def _check_penetration_warp(self, pairs, tol, n_samples):
+        from force_bench.qa_gpu import (
+            WarpMeshDistance, WarpQAStats, validate_target_mesh)
+        requested = "warp_cuda"
+        stats = WarpQAStats()
+        results = {}
+        recheck_margin = float(os.environ.get(
+            "TB_QA_GPU_RECHECK_MM", "0.05")) * 1e-3
+        for pair_i, (la, ma, lb, mb) in enumerate(pairs, 1):
+            pair_name = f"{la}->{lb}"
+            print(f"[QA_PROGRESS] backend=warp_cuda pair={pair_name} "
+                  f"index={pair_i}/{len(pairs)}", flush=True)
+            try:
+                validate_target_mesh(mb, pair_name)
+                frames, points = self._penetration_inputs(
+                    la, ma, lb, mb, n_samples)
+                query = WarpMeshDistance(
+                    mb, device=self.qa_device, stats=stats)
+                distances = query.query(points.reshape(-1)).reshape(
+                    points.shape[:2])
+                frame_depth = np.maximum(distances, 0.0).max(axis=1)
+                index = int(np.argmax(frame_depth))
+                worst = float(frame_depth[index])
+                entry = {
+                    "max_depth_mm": round(worst * 1000, 3),
+                    "at_t": float(self.t[frames[index]]) if worst > 0 else None,
+                    "pass": bool(worst < tol),
+                }
+                if abs(worst - tol) <= recheck_margin:
+                    started = time.perf_counter()
+                    ref = RolloutQA.__new__(RolloutQA)
+                    ref.t, ref.body_q, ref.body_qd = self.t, self.body_q, self.body_qd
+                    ref.labels = self.labels
+                    ref.report = {"checks": {}, "pass": True}
+                    ref.check_penetration_reference(
+                        [(la, ma, lb, mb)], tol, n_samples)
+                    entry = ref.report["checks"]["penetration"]["pairs"][pair_name]
+                    stats.query_s += 0.0
+                    print(f"[QA_TIMING] stage=cpu_recheck elapsed_s="
+                          f"{time.perf_counter()-started:.3f}", flush=True)
+                results[pair_name] = entry
+            except Exception as error:
+                if not self.qa_gpu_fallback:
+                    raise
+                stats.fallback_count += 1
+                stats.fallback_reasons.append(f"{pair_name}: {error}")
+                print(f"[QA_FALLBACK] pair={pair_name} reason={error}",
+                      flush=True)
+                ref = RolloutQA.__new__(RolloutQA)
+                ref.t, ref.body_q, ref.body_qd = self.t, self.body_q, self.body_qd
+                ref.labels = self.labels
+                ref.report = {"checks": {}, "pass": True}
+                ref.check_penetration_reference(
+                    [(la, ma, lb, mb)], tol, n_samples)
+                results[pair_name] = ref.report["checks"]["penetration"]["pairs"][pair_name]
+        self.qa_gpu_stats = stats
+        self.report["qa_backend"] = {
+            "requested": requested,
+            "device": self.qa_device,
+            "fallback_count": stats.fallback_count,
+            "fallback_reasons": stats.fallback_reasons,
+            "bvh_build_s": stats.bvh_build_s,
+            "transfer_s": stats.transfer_s,
+            "compile_init_s": stats.compile_init_s,
+            "query_s": stats.query_s,
+        }
+        actual = "warp_cuda" if not stats.fallback_count else "warp_cuda+reference"
+        print(f"[QA_BACKEND] requested={requested} actual={actual} "
+              f"device={self.qa_device}", flush=True)
+        print(f"[QA_TIMING] stage=bvh_build elapsed_s={stats.bvh_build_s:.3f}",
+              flush=True)
+        print(f"[QA_TIMING] stage=gpu_query elapsed_s="
+              f"{stats.query_s + stats.compile_init_s:.3f}", flush=True)
         self._record_penetration(results, tol)
 
     def check_penetration_reference(
