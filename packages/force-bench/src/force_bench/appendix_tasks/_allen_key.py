@@ -991,6 +991,15 @@ def run(mode: str):
             or not 0.1 <= seat_press_deadband <= 0.3):
         raise ValueError(
             "AK_GS_SEAT_PRESS_DEADBAND_N must be finite and in [0.1, 0.3]")
+    seat_grip_min = float(os.environ.get("AK_GS_SEAT_GRIP_MIN_N", "10.0"))
+    seat_grip_max = float(os.environ.get("AK_GS_SEAT_GRIP_MAX_N", "12.0"))
+    if (not np.isfinite(seat_grip_min) or not np.isfinite(seat_grip_max)
+            or not 10.0 <= seat_grip_min < seat_grip_max <= 14.0):
+        raise ValueError(
+            "AK_GS_SEAT_GRIP_MIN_N/AK_GS_SEAT_GRIP_MAX_N must be finite "
+            "and satisfy 10.0 <= min < max <= 14.0")
+    seat_grip_target = (seat_grip_min, seat_grip_max)
+    seat_grip_is_default = seat_grip_target == (10.0, 12.0)
     # The FR3 is authored first, so its finger drives are dofs 7 and 8.
     # Read the finalized model -- not the builder -- because GS_FINGER_KE may
     # have overridden the authored gains in GelSightRig.finalize().
@@ -1123,7 +1132,11 @@ def run(mode: str):
               lift_preload=False, seat_finger_ke_scale=1.0,
               seat_finger_ke_dirty=False,
               seat_trim_requested=0.0, seat_trim_actual=0.0,
-              seat_trim_floor_saturated=False)
+              seat_trim_floor_saturated=False,
+              seat_grip_ramp=0.0,
+              seat_grip_effective_min=10.0,
+              seat_grip_effective_max=12.0,
+              seat_grip_trim_saturated=False)
     if in_hand:
         st.update(ph="hold", t_start={"hold": 0.0}, G=h["G_start"].copy(),
                   f=f_start, trim=f_start-F_CLOSE_DOF, t_starts=[("hold", 0.0)])
@@ -1285,30 +1298,30 @@ def run(mode: str):
         thread.set_preload(tau, screw_qz()[0])
 
     def update_seat_finger_stiffness(t):
-        """Ramp finalized finger-drive gains and notify the live MuJoCo solver."""
-        if seat_finger_ke_scale == 1.0:
-            return
+        """Ramp finalized finger-drive gains and log seating grip diagnostics."""
         active = (in_hand and GS.GS_ON and mode == "tighten"
                   and st["seated"] and st["ph"] in ("turn", "seat_hold"))
-        target = seat_finger_ke_scale if active else 1.0
-        current = float(st["seat_finger_ke_scale"])
-        # A full 1.0 -> configured-scale transition takes about 0.2 s.
-        max_step = (seat_finger_ke_scale - 1.0) / max(
-            1, int(round(0.2 * rig.fps)))
-        effective = current + float(np.clip(target - current, -max_step, max_step))
-        if effective != current:
-            gains = model.joint_target_ke.numpy()
-            gains[7:9] = finger_ke_base * effective
-            # Mark before either operation: if assign or notify raises, the
-            # outer finally must still attempt an exact baseline restore.
-            st["seat_finger_ke_dirty"] = True
-            model.joint_target_ke.assign(gains)
-            # Newton 1.5 synchronizes MuJoCo Warp actuator gain/bias from the
-            # finalized Newton model through ModelFlags notification.
-            rig.solver.notify_model_changed(seat_notify_flag)
-            st["seat_finger_ke_scale"] = effective
-            if effective == 1.0:
-                st["seat_finger_ke_dirty"] = False
+        if seat_finger_ke_scale != 1.0:
+            target = seat_finger_ke_scale if active else 1.0
+            current = float(st["seat_finger_ke_scale"])
+            # A full 1.0 -> configured-scale transition takes about 0.2 s.
+            max_step = (seat_finger_ke_scale - 1.0) / max(
+                1, int(round(0.2 * rig.fps)))
+            effective = current + float(np.clip(
+                target - current, -max_step, max_step))
+            if effective != current:
+                gains = model.joint_target_ke.numpy()
+                gains[7:9] = finger_ke_base * effective
+                # Mark before either operation: if assign or notify raises, the
+                # outer finally must still attempt an exact baseline restore.
+                st["seat_finger_ke_dirty"] = True
+                model.joint_target_ke.assign(gains)
+                # Newton 1.5 synchronizes MuJoCo Warp actuator gain/bias from
+                # the finalized Newton model through ModelFlags notification.
+                rig.solver.notify_model_changed(seat_notify_flag)
+                st["seat_finger_ke_scale"] = effective
+                if effective == 1.0:
+                    st["seat_finger_ke_dirty"] = False
         if active and int(round(t * rig.fps)) % max(
                 1, int(round(rig.fps / 5))) == 0:
             effective_ke = finger_ke_base * float(st["seat_finger_ke_scale"])
@@ -1316,11 +1329,15 @@ def run(mode: str):
                 f"[AK_SEAT_GRIP] phase={st['ph']} "
                 f"base_ke={finger_ke_base.tolist()} "
                 f"effective_ke={effective_ke.tolist()} "
-                f"pads={last('padL'):.3f}/{last('padR'):.3f}N "
-                f"trim_request_mm={st['seat_trim_requested']/MM:+.3f} "
-                f"trim_actual_mm={st['seat_trim_actual']/MM:+.3f} "
-                f"floor_saturated={st['seat_trim_floor_saturated']} "
-                f"torque={drive_tau()*1000:.2f}mNm", flush=True)
+                f"target_grip_min_N={seat_grip_min:.3f} "
+                f"target_grip_max_N={seat_grip_max:.3f} "
+                f"effective_grip_min_N={st['seat_grip_effective_min']:.3f} "
+                f"effective_grip_max_N={st['seat_grip_effective_max']:.3f} "
+                f"padL_N={last('padL'):.3f} padR_N={last('padR'):.3f} "
+                f"trim_mm={st['seat_trim_actual']/MM:+.3f} "
+                f"trim_saturated={st['seat_grip_trim_saturated']} "
+                f"drive_torque_mNm={drive_tau()*1000:.2f} "
+                f"ramp_progress={st['seat_grip_ramp']:.3f}", flush=True)
 
     def restore_seat_finger_stiffness():
         """Restore exact finalized gains on every abnormal/early exit."""
@@ -1336,18 +1353,50 @@ def run(mode: str):
         st["seat_finger_ke_dirty"] = False
 
     def grip_cmd():
-        """Finger target: F_CLOSE_DOF plus a slow admittance trim that only
-        acts when the mean pad force leaves GRIP_BAND (GelSight readiness)."""
+        """Finger target with one bounded admittance controller for all phases."""
         left, right = last("padL"), last("padR")
         F = 0.5 * (left + right)
         lift_grip = GS.GS_ON and (st["ph"] in ("lift", "lifthold") or
                                   (st["ph"] == "hold" and st["lift_preload"]))
         band = (GS_LIFT_GRIP_BAND if lift_grip else
                 (GS_PICK_GRIP_BAND if GS.GS_ON and st["ph"] == "hold"
-                 else (GS_WORK_GRIP_BAND if st["ph"] in ("insert", "reinsert", "turn", "seat_hold", "extract") else GS_FREE_GRIP_BAND) if GS.GS_ON else GRIP_BAND))
-        if in_hand and GS.GS_ON and mode == "tighten" and st["ph"] in ("reinsert", "turn", "seat_hold") and (st["seated"] or np.degrees(screw_qz()[0]) >= -10.0):
+                 else (GS_WORK_GRIP_BAND if st["ph"] in
+                       ("insert", "reinsert", "turn", "seat_hold", "extract")
+                       else GS_FREE_GRIP_BAND) if GS.GS_ON else GRIP_BAND))
+        # Preserve the original 10--12 N pre-seat/reinsert behavior.  The
+        # configurable enhancement is stricter and only applies after seating
+        # in turn/seat_hold; no second force controller is introduced.
+        legacy_seat_band = (
+            in_hand and GS.GS_ON and mode == "tighten"
+            and st["ph"] in ("reinsert", "turn", "seat_hold")
+            and (st["seated"] or np.degrees(screw_qz()[0]) >= -10.0))
+        seat_grip_active = (
+            in_hand and GS.GS_ON and mode == "tighten"
+            and st["seated"] and st["ph"] in ("turn", "seat_hold"))
+        if legacy_seat_band:
             band = (10.0, 12.0)
-        trim_step = GS_GRIP_TRIM_STEP if GS.GS_ON and st["ph"] in ("hold", "lift", "lifthold") else GRIP_TRIM_STEP
+        if seat_grip_is_default:
+            # Exact V23 control path: the default never interpolates its band.
+            st["seat_grip_ramp"] = 1.0 if seat_grip_active else 0.0
+        elif seat_grip_active:
+            st["seat_grip_ramp"] = min(
+                1.0, st["seat_grip_ramp"]
+                + 1.0 / max(1, int(round(0.2 * rig.fps))))
+            alpha = st["seat_grip_ramp"]
+            band = (
+                10.0 + alpha * (seat_grip_min - 10.0),
+                12.0 + alpha * (seat_grip_max - 12.0),
+            )
+        else:
+            # unwind/extract and every non-seating phase immediately resume
+            # their original bands; the next seating entry starts a fresh ramp.
+            st["seat_grip_ramp"] = 0.0
+        st["seat_grip_effective_min"] = float(band[0])
+        st["seat_grip_effective_max"] = float(band[1])
+
+        trim_step = (GS_GRIP_TRIM_STEP if GS.GS_ON
+                     and st["ph"] in ("hold", "lift", "lifthold")
+                     else GRIP_TRIM_STEP)
         trim_max = GS_GRIP_TRIM_MAX if GS.GS_ON else GRIP_TRIM_MAX
         bilateral_control = GS.GS_ON and st["ph"] in HELD
         low = min(left, right) if bilateral_control else F
@@ -1360,20 +1409,26 @@ def run(mode: str):
             conflict = low < band[0] and high > band[1]
             count = st.get("grip_diag_count", 0)
             st["grip_diag_count"] = count + 1
-            if count % max(1, int(rig.fps / 5)) == 0 or (conflict and not st.get("grip_diag_conflict", False)):
-                print(f"[AK_GRIP] phase={st['ph']} L={left:.3f} R={right:.3f} "
-                      f"min={low:.3f} max={high:.3f} mean={F:.3f} band={band} "
-                      f"trim_mm={st['trim']/MM:.3f} stable_frames={st['grip_stable_frames']} "
-                      f"lift_preload={st['lift_preload']} conflict={conflict}", flush=True)
+            if (count % max(1, int(rig.fps / 5)) == 0
+                    or (conflict and not st.get("grip_diag_conflict", False))):
+                print(
+                    f"[AK_GRIP] phase={st['ph']} L={left:.3f} R={right:.3f} "
+                    f"min={low:.3f} max={high:.3f} mean={F:.3f} band={band} "
+                    f"trim_mm={st['trim']/MM:.3f} "
+                    f"stable_frames={st['grip_stable_frames']} "
+                    f"lift_preload={st['lift_preload']} conflict={conflict}",
+                    flush=True)
             st["grip_diag_conflict"] = conflict
         st["seat_trim_requested"] = float(st["trim"])
         st["seat_trim_floor_saturated"] = False
         if GS.GS_ON:
-            gap = 0.2 * MM if in_hand and mode == "tighten" and band == (10.0, 12.0) else GS_MIN_FACE_GAP
-            if in_hand and mode == "tighten" and band == (10.0, 12.0):
+            gap = 0.2 * MM if in_hand and mode == "tighten" \
+                and legacy_seat_band else GS_MIN_FACE_GAP
+            if in_hand and mode == "tighten" and legacy_seat_band:
                 seat_gap = float(os.environ.get("AK_GS_SEAT_GAP_MM", "0.2"))
                 if not 0.0 <= seat_gap <= 0.2:
-                    raise ValueError("AK_GS_SEAT_GAP_MM must be in [0.0, 0.2]")
+                    raise ValueError(
+                        "AK_GS_SEAT_GAP_MM must be in [0.0, 0.2]")
                 gap = seat_gap * MM
             floor = PAD_FACE_OFF + GS.finger_offset() + 0.5 * gap
             floor_trim = floor - F_CLOSE_DOF
@@ -1381,6 +1436,9 @@ def run(mode: str):
             st["seat_trim_floor_saturated"] = bool(
                 st["seat_trim_requested"] < floor_trim - 1.0e-12)
         st["seat_trim_actual"] = float(st["trim"])
+        st["seat_grip_trim_saturated"] = bool(
+            st["seat_trim_floor_saturated"]
+            or abs(st["trim"]) >= trim_max - 1.0e-12)
         return F_CLOSE_DOF + st["trim"]
 
     def end_stroke(t, q):
