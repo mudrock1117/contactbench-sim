@@ -985,6 +985,12 @@ def run(mode: str):
         "AK_GS_SEAT_FINGER_KE_SCALE", "1.0"))
     if not 1.0 <= seat_finger_ke_scale <= 1.25:
         raise ValueError("AK_GS_SEAT_FINGER_KE_SCALE must be in [1.0, 1.25]")
+    seat_press_deadband = float(os.environ.get(
+        "AK_GS_SEAT_PRESS_DEADBAND_N", "0.3"))
+    if (not np.isfinite(seat_press_deadband)
+            or not 0.1 <= seat_press_deadband <= 0.3):
+        raise ValueError(
+            "AK_GS_SEAT_PRESS_DEADBAND_N must be finite and in [0.1, 0.3]")
     # The FR3 is authored first, so its finger drives are dofs 7 and 8.
     # Read the finalized model -- not the builder -- because GS_FINGER_KE may
     # have overridden the authored gains in GelSightRig.finalize().
@@ -1267,10 +1273,12 @@ def run(mode: str):
         st["G_log"].append(np.round(Gn[:3, 3] / MM, 2).tolist())
         print(f"   in-hand pose re-measured: TCP in K moved {np.round(d, 2)} mm")
 
-    def press_servo(fz, target=PRESS_N, rate=0.5e-5, limits=PRESS_LIM):
+    def press_servo(fz, target=PRESS_N, rate=0.5e-5, limits=PRESS_LIM,
+                    deadband=0.3):
         err = target - fz
-        if abs(err) > 0.3:
-            st["press"] = float(np.clip(st["press"] + rate * np.sign(err), *limits))
+        if abs(err) > deadband:
+            st["press"] = float(np.clip(
+                st["press"] + rate * np.sign(err), *limits))
 
     def set_preload(tau):
         st["preload"] = float(tau)
@@ -1580,6 +1588,7 @@ def run(mode: str):
             fz = last_vec("key_screw")[2]
             seat_press = PRESS_N
             press_limits = PRESS_LIM
+            press_deadband = 0.3
             if in_hand and GS.GS_ON and mode == "tighten" and st["seated"]:
                 seat_press = float(os.environ.get("AK_GS_SEAT_PRESS_N", "0.5"))
                 if not 0.5 <= seat_press <= 1.5:
@@ -1588,10 +1597,15 @@ def run(mode: str):
                 if not 0.4 <= seat_press_max_mm <= 0.8:
                     raise ValueError("AK_GS_SEAT_PRESS_MAX_MM must be in [0.4, 0.8]")
                 press_limits = (PRESS_LIM[0], seat_press_max_mm * MM)
-            press_servo(fz, seat_press, limits=press_limits)
+                press_deadband = seat_press_deadband
+            press_error = seat_press - fz
+            servo_active = abs(press_error) > press_deadband
+            press_servo(
+                fz, seat_press, limits=press_limits,
+                deadband=press_deadband)
             if in_hand and GS.GS_ON and mode == "tighten" and st["seated"] and int(round(t * rig.fps)) % 20 == 0:
                 saturated = any(abs(st["press"] - lim) < 1e-9 for lim in press_limits)
-                print(f"[AK_SEAT_PRESS] target={seat_press:.2f}N actual={fz:.2f}N pads={last('padL'):.2f}/{last('padR'):.2f}N torque={drive_tau()*1000:.2f}mNm press_mm={st['press']/MM:.3f} press_max_mm={press_limits[1]/MM:.3f} saturated={saturated}", flush=True)
+                print(f"[AK_SEAT_PRESS] target={seat_press:.2f}N actual={fz:.2f}N pads={last('padL'):.2f}/{last('padR'):.2f}N torque={drive_tau()*1000:.2f}mNm press_mm={st['press']/MM:.3f} press_max_mm={press_limits[1]/MM:.3f} saturated={saturated} deadband_N={press_deadband:.3f} error_N={press_error:.3f} servo_active={servo_active}", flush=True)
             sub = st["turn_sub"]
             tau_now = drive_tau()
             st["tau_pk"] = max(st["tau_pk"], tau_now)
