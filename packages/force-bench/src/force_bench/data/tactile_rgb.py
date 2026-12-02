@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import tempfile
 
+import imageio.v3 as iio
 import numpy as np
 
 PAD_ORDER = ("gel_left", "gel_right")
@@ -104,3 +105,62 @@ class TactileRGBCapture:
         if self.staging.parent == self.output and self.staging.name.startswith(".tactile-rgb-"):
             shutil.rmtree(self.staging, ignore_errors=True)
         self._closed = True
+
+
+def validate_tactile_rgb_episode(path, metadata, state_timestamps=None):
+    """Validate both physical GelSight RGB streams without importing simulation."""
+    description = metadata.get("tactile_rgb")
+    if description is None:
+        return
+    if description.get("enabled") is not True:
+        raise ValueError("tactile_rgb metadata must describe an enabled capture")
+    if tuple(description.get("pad_order", ())) != PAD_ORDER:
+        raise ValueError(f"tactile RGB pad_order must be {PAD_ORDER}")
+    shape = tuple(int(value) for value in description.get("native_shape", ()))
+    if len(shape) != 3 or shape[-1] != 3 or any(value <= 0 for value in shape):
+        raise ValueError("tactile RGB native_shape must be [H,W,3]")
+    state_timestamps = (None if state_timestamps is None else
+                        np.asarray(state_timestamps, dtype=np.float64))
+    for pad in PAD_ORDER:
+        directory = Path(path) / "rgb" / "tactile" / pad
+        timestamps_path = directory / "timestamps.npy"
+        timestamps = np.load(timestamps_path, allow_pickle=False)
+        if (timestamps.dtype != np.float64 or timestamps.ndim != 1
+                or len(timestamps) == 0 or not np.isfinite(timestamps).all()
+                or (len(timestamps) > 1
+                    and not (np.diff(timestamps) > 0).all())):
+            raise ValueError(
+                f"tactile RGB timestamps for {pad} must be a nonempty, "
+                "strictly increasing float64 vector")
+        files = sorted((directory / "images").glob("*.png"))
+        expected = [f"{index:06d}.png" for index in range(len(timestamps))]
+        if [file.name for file in files] != expected:
+            raise ValueError(
+                f"tactile RGB image sequence for {pad} does not match timestamps")
+        manifest = json.loads((directory / "manifest.json").read_text())
+        hashes = manifest.get("files_sha256", {})
+        hashed = [timestamps_path, *files]
+        relative = {
+            file.relative_to(directory).as_posix() for file in hashed}
+        if set(hashes) != relative:
+            raise ValueError(
+                f"tactile RGB manifest for {pad} does not match stream files")
+        for file in hashed:
+            name = file.relative_to(directory).as_posix()
+            if hashlib.sha256(file.read_bytes()).hexdigest() != hashes[name]:
+                raise ValueError(f"tactile RGB checksum mismatch: {pad}/{name}")
+        for file in files:
+            image = iio.imread(file)
+            if image.dtype != np.uint8 or image.shape != shape:
+                raise ValueError(
+                    f"invalid tactile RGB image {pad}/{file.name}: "
+                    f"{image.shape} {image.dtype}")
+        if state_timestamps is not None:
+            indices = np.searchsorted(state_timestamps, timestamps)
+            if (np.any(indices >= len(state_timestamps))
+                    or not np.allclose(
+                        state_timestamps[indices], timestamps,
+                        rtol=0.0, atol=1e-12)):
+                raise ValueError(
+                    f"tactile RGB timestamps for {pad} are not aligned "
+                    "to simulator state timestamps")
