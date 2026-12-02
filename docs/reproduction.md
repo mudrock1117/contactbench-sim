@@ -578,3 +578,74 @@ to `FTP1InferenceWrapper`; the wrapper applies its official image/state/tactile
 normalization and GelSightMini tokenizer. These pure adapter tests are added but were
 not run. No model architecture, expert controller, task success logic, or physics
 parameters were changed.
+
+
+## E1-DP1 — official DP Allen Key protocol
+
+Allen Key training uses the pinned official Diffusion Policy workspace and its
+encoder, U-Net, scheduler, normalizer, EMA, optimizer, checkpointing, and action
+slice unchanged. ContactBench supplies wrist RGB, 10D relative EEF state/action,
+and episode-disjoint splits. The 10D action is relative translation in metres,
+rotation 6D, and absolute gripper width in metres; all 16 targets share the TCP
+anchor measured at the current planning observation. The upstream current-action
+offset remains index `n_obs_steps - 1 = 1`, and only 8 predicted actions are
+executed before replanning.
+
+Formal runs require a JSON split manifest. Paths are relative to `TB_DP_DATA`;
+each entry repeats the recorded episode ID and seed so stale or mislabelled
+manifests fail before window construction. Failed/unvalidated QA episodes,
+duplicate IDs, cross-split paths, task mismatches, and seed mismatches are
+rejected.
+
+```json
+{
+  "version": 1,
+  "task": "tighten_screw_with_allen_key_from_table",
+  "splits": {
+    "train": [{"path": "episode_train", "episode_id": "episode_train", "seed": 0}],
+    "validation": [{"path": "episode_val", "episode_id": "episode_val", "seed": 1}],
+    "test": [{"path": "episode_test", "episode_id": "episode_test", "seed": 2}]
+  }
+}
+```
+
+Legacy datasets without a manifest retain deterministic whole-episode
+`val_ratio` splitting. With `val_ratio=0`, validation is deliberately empty:
+training windows are never relabelled as independent validation. Normalization
+is fitted only by the train dataset and uses the numeric EEF path, so no PNG is
+decoded by `get_normalizer()` or `get_all_actions()`.
+
+```bash
+export TB_DP_DATA=outputs/datasets/allen_key_multimodal
+export TB_DP_SPLIT_MANIFEST=configs/allen_key_dp_splits.json
+
+python -m force_bench.dp.audit_official_dataset \
+  --config packages/force-bench/config/dp/allen_key_smoke.yaml
+
+python -m force_bench.dp.official_train \
+  --config packages/force-bench/config/dp/allen_key_smoke.yaml
+python -m force_bench.dp.official_train \
+  --config packages/force-bench/config/dp/allen_key_paper.yaml
+
+python -m force_bench.dp.official_predict \
+  --config packages/force-bench/config/dp/allen_key_smoke.yaml \
+  --checkpoint outputs/dp/official_allen_key_smoke/checkpoints/latest.ckpt \
+  --split validation
+
+pytest -q packages/force-bench/tests/test_dp_allen_key_protocol.py \
+  packages/force-bench/tests/test_a4_official_dp.py
+```
+
+The smoke profile is one epoch with at most 100 optimizer updates, batch size 4,
+W&B disabled, and last-checkpoint saving. The paper-oriented profile keeps batch
+64, LR 1e-4, cosine schedule, 500 warmup steps, 501 epochs, EMA, validation, and
+periodic checkpoints. Neither profile claims undisclosed ContactBench paper
+hyperparameters: remaining architecture and optimizer values are the locked
+official workspace defaults already used by B1.
+
+New checkpoints save an explicit ContactBench contract (12 Hz, wrist camera,
+10D fixed-anchor EEF semantics). Older verified 10D checkpoints remain loadable
+through a warning-producing legacy contract derivation; any timing, camera,
+shape, or action-semantics mismatch is rejected. Offline prediction defaults to
+the validation split and requires `--split train` explicitly for engineering
+single-episode smoke datasets.
