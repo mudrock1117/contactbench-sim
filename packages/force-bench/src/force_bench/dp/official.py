@@ -50,8 +50,31 @@ def run_workspace(path):
     return workspace
 
 
+def _checkpoint_contract(cfg):
+    """Return explicit contract, deriving the pre-E1 contract for old checkpoints."""
+    import warnings
+    from omegaconf import OmegaConf
+    explicit = cfg.get("contactbench_contract")
+    if explicit is not None:
+        return OmegaConf.to_container(explicit, resolve=True), False
+    dataset = cfg.task.dataset
+    action_dim = int(cfg.shape_meta.action.shape[0])
+    if action_dim != 10:
+        raise ValueError("legacy checkpoint has no contract and is not a 10D EEF policy")
+    warnings.warn(
+        "checkpoint predates contactbench_contract; deriving the legacy 10D EEF "
+        "contract from its saved dataset configuration", RuntimeWarning)
+    return {
+        "policy_hz": float(dataset.get("policy_hz", 12)),
+        "camera": str(dataset.get("camera", "wrist")),
+        "action_dim": action_dim,
+        "action_semantics":
+            "fixed_chunk_anchor_relative_eef_xyz_rot6d_absolute_gripper_width_m",
+    }, True
+
+
 def validate_checkpoint_contract(cfg, payload):
-    """Reject a checkpoint whose model/time contract differs from runtime YAML."""
+    """Reject checkpoints whose model, timing, camera or action contract differs."""
     saved = payload.get("cfg")
     if saved is None:
         raise ValueError("official checkpoint has no saved cfg")
@@ -66,3 +89,9 @@ def validate_checkpoint_contract(cfg, payload):
     runtime_obs = OmegaConf.to_container(cfg.shape_meta.obs, resolve=True)
     if saved_obs != runtime_obs:
         raise ValueError("checkpoint observation shapes differ from config")
+    saved_contract, _ = _checkpoint_contract(saved)
+    runtime_contract, _ = _checkpoint_contract(cfg)
+    if saved_contract != runtime_contract:
+        raise ValueError(
+            f"checkpoint ContactBench contract {saved_contract} differs from "
+            f"runtime contract {runtime_contract}")
