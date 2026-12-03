@@ -285,6 +285,8 @@ def test_real_e2_yaml_hydra_dataset_integration(tmp_path,monkeypatch):
     assert val_dataset.episode_id_filter is None
     assert val_dataset.timing.sampling_protocol==CAUSAL_PROTOCOL
     assert [path.name for path in val_dataset.episode_paths]==["seed34"]
+    with pytest.raises(ValueError,match="train split"):
+        val_dataset.get_normalizer()
 
     full_cfg=OmegaConf.load(config_dir/"official_allen_key_d3_v2.yaml")
     OmegaConf.resolve(full_cfg)
@@ -295,5 +297,9 @@ def test_real_e2_yaml_hydra_dataset_integration(tmp_path,monkeypatch):
     legacy=ContactBenchOfficialDPDataset(
         tmp_path,success_only=True,split="train")
     assert legacy.timing.sampling_protocol==CAUSAL_PROTOCOL_LEGACY
+    legacy_cfg=OmegaConf.load(config_dir/"official_smoke.yaml")
+    OmegaConf.resolve(legacy_cfg)
+    legacy_from_yaml=hydra.utils.instantiate(legacy_cfg.task.dataset)
+    assert legacy_from_yaml.timing.sampling_protocol==CAUSAL_PROTOCOL_LEGACY
     with pytest.raises(ValueError,match="matched 0 episodes"):
         hydra.utils.instantiate(cfg.task.dataset,episode_id="missing")
