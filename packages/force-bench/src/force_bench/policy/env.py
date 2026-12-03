@@ -448,10 +448,7 @@ class ClosedLoopPolicyEnv:
                     "position_m":float(np.linalg.norm(
                         decoded[:3,3]-target[:3,3])),
                     "rotation_rad":float(np.linalg.norm(
-                        __import__(
-                            "force_bench.robot.eef_action",
-                            fromlist=["_matrix_to_rotvec"]
-                        )._matrix_to_rotvec(
+                        _matrix_to_rotvec(
                             decoded[:3,:3].T@target[:3,:3])))}
             diagnostics.update({
                 "action_representation":
