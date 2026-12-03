@@ -70,6 +70,9 @@ def _allen_runtime_report(runtime, timestamp, evaluation_context="partial"):
     if not rows:
         return {"status":"unvalidated","success":None,"strict_success":None,
                 "physical_success":None,"source":"allen_key_policy_runtime",
+                "evaluation_context":evaluation_context,
+                "evaluation_finalized":evaluation_context=="final",
+                "task_complete":False,
                 "unsupported_checks":["no 60 Hz policy physics evidence"],
                 "reason":"policy physics produced no frames"}
     th=runtime.thresholds
@@ -365,7 +368,10 @@ def _allen_runtime_report(runtime, timestamp, evaluation_context="partial"):
     return {
         "evaluation_protocol_version":"allen_key_policy_qa_v2_event_windows",
         "evaluation_context":evaluation_context,
-        "task_complete":bool(evaluation_context=="final"),
+        "evaluation_finalized":bool(evaluation_context=="final"),
+        "task_complete":bool(
+            evaluation_context=="final"
+            and all(checks[name]["pass"] is True for name in required_task)),
         "classified_final_strict_success":classified_strict,
         "strict_equivalence_status":"pending_runtime_comparison",
         "status":("partial" if evaluation_context=="partial" else
