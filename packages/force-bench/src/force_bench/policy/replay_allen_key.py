@@ -10,15 +10,54 @@ import numpy as np
 
 from force_bench.appendix_tasks.registry import BY_NAME
 from force_bench.data.episode import load_episode
-from force_bench.data.timebase import PolicyTimeConfig, causal_indices, policy_action_ticks
+from force_bench.data.timebase import CAUSAL_PROTOCOL, PolicyTimeConfig
 from force_bench.policy.env import ClosedLoopPolicyEnv, PolicyEnvConfig
-from force_bench.policy.replay_protocol import ReplayCounters, chunk_plan, replay_scene_plan
+from force_bench.policy.replay_protocol import (
+    EXPERT_12HZ_MODES, EXPERT_RELATIVE_12HZ, EXPERT_WORLD_TARGET_12HZ,
+    ReplayCounters, chunk_plan, expert_action_10d, expert_policy_samples,
+    replay_scene_plan)
 from force_bench.robot.eef_action import (
-    _matrix_to_rotvec, encode_relative_eef, pose_xyzw_to_matrix)
+    _matrix_to_rotvec, pose_xyzw_to_matrix)
+from force_bench.dp.diagnostics import (
+    ClosedLoopDiagnosticWriter, physical_snapshot)
 
 
 TASK = "tighten_screw_with_allen_key_from_table"
-MODES = ("joint_60hz", "eef_target_60hz", "eef_relative_12hz")
+MODES = (
+    "joint_60hz", "eef_target_60hz", "eef_relative_12hz",
+    *EXPERT_12HZ_MODES)
+
+
+def _pose_tracking(target,actual):
+    if target is None:
+        return {"position_tracking_error_m":None,
+                "rotation_tracking_error_rad":None}
+    target=np.asarray(target,float)
+    actual=np.asarray(actual,float)
+    return {
+        "position_tracking_error_m":float(np.linalg.norm(
+            target[:3,3]-actual[:3,3])),
+        "rotation_tracking_error_rad":float(np.linalg.norm(
+            _matrix_to_rotvec(actual[:3,:3].T@target[:3,:3])))}
+
+
+def _runtime_interval_start(env):
+    runtime=getattr(env,"task_physics",None)
+    return None if runtime is None else len(runtime.history)
+
+
+def _runtime_interval_peak(env,start):
+    runtime=getattr(env,"task_physics",None)
+    if runtime is None or start is None:
+        return {"robot_screw_contact_interval_peak_N":None,
+                "robot_screw_contact_interval_status":"unavailable"}
+    rows=list(runtime.history)[start:]
+    if not rows:
+        return {"robot_screw_contact_interval_peak_N":None,
+                "robot_screw_contact_interval_status":"not_measured"}
+    return {"robot_screw_contact_interval_peak_N":float(max(
+                row.robot_screw_force_N for row in rows)),
+            "robot_screw_contact_interval_status":"measured"}
 
 
 def _eef_delta(adapter, target, width):
@@ -122,6 +161,9 @@ def main(argv=None):
     parser.add_argument("--strict-qa", action="store_true")
     parser.add_argument("--post-policy-probe", action="store_true")
     parser.add_argument("--geometry-qa", action="store_true")
+    parser.add_argument(
+        "--diagnostics-dir",
+        help="optional strict JSON summary and per-action actions.jsonl")
     args = parser.parse_args(argv)
     if args.max_actions is not None and args.max_actions < 1:
         parser.error("--max-actions must be positive")
@@ -129,6 +171,8 @@ def main(argv=None):
         parser.error("--observation-horizon must be positive")
     if not 1 <= args.execution_horizon <= 16:
         parser.error("--execution-horizon must be in [1, 16]")
+    if args.mode in EXPERT_12HZ_MODES and args.execution_horizon != 1:
+        parser.error("expert diagnostic modes require --execution-horizon 1")
 
     ep = load_episode(args.episode)
     if ep.metadata.get("task") != TASK:
@@ -136,14 +180,16 @@ def main(argv=None):
     if args.mode != "joint_60hz":
         _required_eef(ep)
     plan = replay_scene_plan(ep.metadata, BY_NAME[TASK])
-    hz = 12.0 if args.mode == "eef_relative_12hz" else 60.0
+    relative_mode = args.mode == "eef_relative_12hz" or args.mode in EXPERT_12HZ_MODES
+    hz = 12.0 if relative_mode else 60.0
     action_type = (
         "joint_position" if args.mode == "joint_60hz"
-        else "eef_relative_10d" if args.mode == "eef_relative_12hz"
+        else "eef_relative_10d" if relative_mode
         else "eef_delta")
     time_config = PolicyTimeConfig(
         physics_hz=60.0, policy_hz=hz,
-        observation_horizon=args.observation_horizon, action_horizon=16)
+        observation_horizon=args.observation_horizon, action_horizon=16,
+        sampling_protocol=CAUSAL_PROTOCOL)
     env = ClosedLoopPolicyEnv(
         TASK,
         config=PolicyEnvConfig(
@@ -156,6 +202,8 @@ def main(argv=None):
         seed=plan.episode_seed,
         scene_args=plan.scene_args)
     counters = ReplayCounters()
+    writer = (None if args.diagnostics_dir is None
+              else ClosedLoopDiagnosticWriter(args.diagnostics_dir))
     terminated = truncated = False
     termination_reason = None
     try:
@@ -195,28 +243,78 @@ def main(argv=None):
                 if terminated or truncated:
                     break
         else:
-            ticks = policy_action_ticks(ep["timestamps"], time_config)
+            ticks, source_grid = expert_policy_samples(
+                ep["timestamps"], time_config, max_actions=args.max_actions)
             transition_times = ep["timestamps"][:-1]
             targets = ep["action_tcp_target_world_xyzw"]
             widths = ep["action_gripper_width_m"]
-            total = len(ticks) if args.max_actions is None else min(
-                len(ticks), args.max_actions)
+            replay_mode = (
+                EXPERT_WORLD_TARGET_12HZ
+                if args.mode == EXPERT_WORLD_TARGET_12HZ
+                else EXPERT_RELATIVE_12HZ)
+            total = len(ticks)
             for index, predicted, execute in chunk_plan(
                     total, time_config.action_horizon,
                     args.execution_horizon):
-                query = ticks[index:index + predicted]
-                source = causal_indices(transition_times, query)
+                source = source_grid[index:index + predicted]
                 anchor_source = int(source[0])
-                anchor = pose_xyzw_to_matrix(
+                expert_anchor = pose_xyzw_to_matrix(
                     ep["action_anchor_tcp_pose_world_xyzw"][anchor_source])
+                actual_anchor = env.tcp_adapter.actual_tcp_transform().copy()
                 chunk = np.stack([
-                    encode_relative_eef(
-                        anchor, pose_xyzw_to_matrix(targets[row]), widths[row])
+                    expert_action_10d(
+                        replay_mode,actual_anchor=actual_anchor,
+                        expert_anchor=expert_anchor,
+                        expert_target=pose_xyzw_to_matrix(targets[row]),
+                        gripper_width_m=widths[row])
                     for row in source])
                 env.replan(chunk)
                 for offset in range(execute):
-                    _, _, terminated, truncated, info = env.step_next()
-                    _record_step(index + offset, info, counters)
+                    action_index=index+offset
+                    source_index=int(source[offset])
+                    before=env.tcp_adapter.actual_tcp_transform().copy()
+                    history_start=_runtime_interval_start(env)
+                    observation, _, terminated, truncated, info = env.step_next()
+                    after=env.tcp_adapter.actual_tcp_transform().copy()
+                    _record_step(action_index, info, counters)
+                    if writer is not None:
+                        diagnostics=info.get("action_diagnostics",{})
+                        decoded=diagnostics.get("decoded_target_tcp_world")
+                        physical=physical_snapshot(env)
+                        physical.update(_runtime_interval_peak(
+                            env,history_start))
+                        writer.action({
+                            "action_index":action_index,
+                            "mode":args.mode,
+                            "command_timestamp":info.get("command_timestamp"),
+                            "effective_until":info.get("effective_until"),
+                            "expert_source_index":source_index,
+                            "expert_source_timestamp":float(
+                                transition_times[source_index]),
+                            "timestamp_lag_s":float(
+                                ticks[action_index]
+                                -transition_times[source_index]),
+                            "expert_anchor_tcp_world":expert_anchor,
+                            "expert_target_tcp_world":pose_xyzw_to_matrix(
+                                targets[source_index]),
+                            "raw_action_10d":chunk[offset],
+                            "tcp_before_world":before,
+                            "decoded_target_tcp_world":decoded,
+                            "tcp_after_world":after,
+                            "tracking":_pose_tracking(decoded,after),
+                            "target_gripper_width_m":float(
+                                widths[source_index]),
+                            "actual_gripper_width_m":float(
+                                observation["robot_joint_position"][7:9].sum()),
+                            "action_success":bool(
+                                info.get("action_success",False)),
+                            "action_clipped":bool(
+                                info.get("action_clipped",False)),
+                            "ik_position_error_m":diagnostics.get(
+                                "ik_position_error_m"),
+                            "ik_rotation_error_rad":diagnostics.get(
+                                "ik_rotation_error_rad"),
+                            "physical":physical})
                     termination_reason = info.get(
                         "termination_reason", info.get("reason"))
                     if terminated or truncated:
@@ -234,7 +332,7 @@ def main(argv=None):
             "prediction_horizon": 16,
             "execution_horizon": (
                 args.execution_horizon
-                if args.mode == "eef_relative_12hz" else 1),
+                args.execution_horizon if relative_mode else 1),
             "physics_steps": physics_steps,
             "simulated_duration_s": policy_duration,
             "terminated": bool(terminated),
@@ -242,6 +340,8 @@ def main(argv=None):
             "termination_reason": termination_reason,
             "evaluation": report,
         }
+        if writer is not None:
+            writer.summary(summary)
         print(json.dumps(
             summary, indent=2, allow_nan=False,
             default=lambda value: np.asarray(value).tolist()))
