@@ -1,7 +1,7 @@
 from __future__ import annotations
 import argparse, json, numpy as np, torch
-from hydra.utils import instantiate
 from .official import validate_checkpoint_contract, workspace_from_yaml
+from .official_dataset import instantiate_evaluation_dataset
 
 def main(argv=None):
     p=argparse.ArgumentParser(description="Offline prediction with the configured official dataset")
@@ -14,7 +14,7 @@ def main(argv=None):
     payload=ws.load_checkpoint(path=a.checkpoint,map_location=a.device)
     checkpoint_state=validate_checkpoint_contract(ws.cfg,payload,workspace=ws)
     policy=(getattr(ws,"ema_model",None) or ws.model).to(a.device).eval()
-    dataset=instantiate(ws.cfg.task.dataset,split=a.split)
+    dataset=instantiate_evaluation_dataset(ws.cfg.task.dataset,a.split)
     if not len(dataset):
         raise ValueError(
             f"split {a.split!r} has no windows; choose an explicit populated split "
@@ -34,6 +34,9 @@ def main(argv=None):
       "finite":bool(np.isfinite(action).all()),"min":float(action.min()),"max":float(action.max()),
       "mae":float(np.abs(action-expert).mean()),"observation_offset":offset,
       "inference_model":checkpoint_state["inference_model"],
-      "legacy_contract":checkpoint_state["legacy_contract"]}))
+      "legacy_contract":checkpoint_state["legacy_contract"],
+      "training_episode_id":ws.cfg.get(
+          "contactbench_contract",{}).get("train_episode_id"),
+      "evaluation_dataset_identity":dataset.dataset_identity}))
     return 0
 if __name__=="__main__": raise SystemExit(main())
