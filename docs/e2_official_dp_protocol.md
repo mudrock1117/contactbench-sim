@@ -19,8 +19,19 @@ also sends its expected task name to the inference server.
 `official_train` calls the pinned upstream workspace unchanged, then uses its
 BaseWorkspace serializer to write both a unique
 `final-step-NNNNNNNN.ckpt` and the resume `latest.ckpt`, plus a sidecar with
-the actual global step and epoch. Periodic checkpoints remain controlled by
-the upstream workspace.
+the actual global step, epoch, and requested step plan. Periodic checkpoints
+remain controlled by the upstream workspace.
+
+In upstream commit 5ba07ac, `training.max_train_steps` limits batches **per
+epoch**; it is not a total/global limit. The adapter therefore exposes it as
+`--max-steps-per-epoch`. `--target-global-step N` is a fresh-run exact mode:
+it measures the complete training dataloader, requires
+`gradient_accumulate_every=1`, and only accepts N divisible by full
+batches-per-epoch. This keeps optimizer updates, cosine scheduler duration,
+epoch shuffling, and recorded global_step consistent. Non-divisible targets
+fail with the adjacent valid values instead of silently approximating. The
+single-episode YAML intentionally defaults to one complete epoch and no
+per-epoch truncation; duration must be selected explicitly.
 
 The single-episode configuration filters only the declared training split.
 Validation remains the manifest's validation split. Evaluation of the selected
