@@ -145,7 +145,8 @@ def main(argv=None):
                 if terminated or truncated: break
         evaluation=env.evaluate(
             run_post_policy_probe=a.post_policy_probe,
-            run_geometry_qa=a.geometry_qa)
+            run_geometry_qa=a.geometry_qa,
+            evaluation_context="final")
         print(json.dumps({"steps":steps,"replans":replans,
                           "execution_horizon":a.execution_horizon,
                           "action_representation":a.action_representation,
