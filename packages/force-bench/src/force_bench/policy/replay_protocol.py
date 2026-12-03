@@ -4,6 +4,45 @@ from __future__ import annotations
 from dataclasses import dataclass
 from numbers import Integral
 
+import numpy as np
+
+from force_bench.data.timebase import causal_indices, policy_action_ticks
+from force_bench.robot.eef_action import encode_relative_eef
+
+
+EXPERT_RELATIVE_12HZ = "expert_relative_12hz"
+EXPERT_WORLD_TARGET_12HZ = "expert_world_target_12hz"
+EXPERT_12HZ_MODES = (EXPERT_RELATIVE_12HZ, EXPERT_WORLD_TARGET_12HZ)
+
+
+def expert_policy_samples(state_timestamps, time_config, *, max_actions=None):
+    """Return one shared causal source grid for both 12 Hz expert controls."""
+    ticks=policy_action_ticks(state_timestamps,time_config)
+    if max_actions is not None:
+        if int(max_actions)<1:
+            raise ValueError("max_actions must be positive")
+        ticks=ticks[:int(max_actions)]
+    source=causal_indices(
+        np.asarray(state_timestamps,dtype=np.float64)[:-1],ticks,
+        protocol=time_config.sampling_protocol)
+    if np.any(source<0) or np.any(source>=len(state_timestamps)-1):
+        raise ValueError("expert replay query crosses the episode boundary")
+    return ticks,source.astype(np.int64)
+
+
+def expert_action_10d(mode, *, actual_anchor, expert_anchor,
+                      expert_target, gripper_width_m):
+    """Encode diagnostic B/C targets for the common relative-EEF executor."""
+    if mode==EXPERT_RELATIVE_12HZ:
+        anchor=expert_anchor
+    elif mode==EXPERT_WORLD_TARGET_12HZ:
+        anchor=actual_anchor
+    else:
+        raise ValueError(f"unsupported expert 12 Hz mode {mode!r}")
+    return encode_relative_eef(
+        np.asarray(anchor,float),np.asarray(expert_target,float),
+        float(gripper_width_m))
+
 
 @dataclass(frozen=True)
 class ReplayScenePlan:
