@@ -37,15 +37,24 @@ class InferenceClient:
     def __init__(self, host="127.0.0.1", port=8765, timeout=120.0):
         self.sock = socket.create_connection((host, int(port)), timeout=timeout)
 
-    def predict(self, proprio, images):
+    def predict(self, proprio, images, *, seed=None, return_details=False):
         payload = {"proprio": np.asarray(proprio, dtype=np.float32)}
         payload.update({f"rgb_{name}": np.asarray(value, dtype=np.uint8)
                         for name, value in images.items()})
+        if seed is not None:
+            payload["diagnostic_seed"] = np.asarray(int(seed), dtype=np.int64)
+        if return_details:
+            payload["return_details"] = np.asarray(True)
         send_arrays(self.sock, payload)
         response = receive_arrays(self.sock)
         if "error" in response:
             raise RuntimeError(bytes(response["error"]).decode())
-        return np.asarray(response["actions"], dtype=np.float32)
+        actions = np.asarray(response["actions"], dtype=np.float32)
+        if not return_details:
+            return actions
+        result = dict(response)
+        result["actions"] = actions
+        return result
 
     def close(self):
         self.sock.close()
