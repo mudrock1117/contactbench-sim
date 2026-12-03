@@ -311,6 +311,7 @@ class ClosedLoopPolicyEnv:
         sample_gels = getattr(self.rig, "_sample_gels", None)
         if sample_gels is not None and getattr(self.rig, "gel_sensors", {}):
             solver_forces = self.rig._gel_solver_forces(self.rig.s0)
+            self.rig._policy_gel_solver_forces = dict(solver_forces)
             gel_forces = {}
             sample_gels(self.rig.s0, frame_dt, gel_forces, solver_forces)
             self.rig.last_forces.update(gel_forces)
