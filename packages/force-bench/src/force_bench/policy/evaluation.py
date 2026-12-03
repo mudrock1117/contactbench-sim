@@ -1,12 +1,43 @@
 """Policy-rollout evaluation that is independent of expert phase state."""
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import numpy as np
 
 from force_bench.geometry import world_T
 
 
 MM = 1.0e-3
+
+
+def nonfinite_report_metrics(value, path="$"):
+    """Return paths for genuine non-finite numeric report values."""
+    found = []
+    if isinstance(value, Mapping):
+        for key, item in value.items():
+            found.extend(nonfinite_report_metrics(item, f"{path}.{key}"))
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            found.extend(nonfinite_report_metrics(item, f"{path}[{index}]"))
+    elif isinstance(value, np.ndarray):
+        if np.issubdtype(value.dtype, np.number):
+            for index in np.argwhere(~np.isfinite(value)):
+                suffix = "".join(f"[{int(part)}]" for part in index)
+                found.append((f"{path}{suffix}", value[tuple(index)].item()))
+    elif isinstance(value, (float, np.floating)) and not np.isfinite(value):
+        found.append((path, float(value)))
+    return found
+
+
+def validate_evaluation_report(report):
+    """Reject physical/calculation NaN/Inf with precise field paths."""
+    invalid = nonfinite_report_metrics(report)
+    if invalid:
+        detail = ", ".join(f"{path}={value!r}" for path, value in invalid)
+        raise ValueError(
+            "evaluation report contains non-finite physical metrics: " + detail)
+    return report
 
 
 def _allen_runtime_report(runtime, timestamp):
@@ -38,43 +69,52 @@ def _allen_runtime_report(runtime, timestamp):
 
     if runtime.in_hand:
         held = table < 0.01
-        both = float(np.mean(
-            (pads[held, 0] > 0.5) & (pads[held, 1] > 0.5))) if held.any() else 0.0
+        both = (float(np.mean(
+            (pads[held, 0] > 0.5) & (pads[held, 1] > 0.5)))
+                if held.any() else None)
         checks["picked_up_from_table"] = {
-            "pass": bool(both > 0.98 and float(table.max()) < 0.01),
+            "pass": bool(both is not None and both > 0.98
+                         and float(table.max()) < 0.01),
             "start_mode": "free_tool_in_hand",
             "both_pads_loaded_fraction": both,
             "table_contact_max_N": float(table.max())}
     else:
         start = t <= t[0] + 0.2
         carried = (com_z > com_z[0] + 0.010) & (table < 0.01)
-        both = float(np.mean(
+        both = (float(np.mean(
             (pads[carried, 0] > 0.5) & (pads[carried, 1] > 0.5)
-        )) if carried.any() else 0.0
+        )) if carried.any() else None)
         rise = float((com_z.max() - com_z[0]) / MM)
         checks["picked_up_from_table"] = {
             "pass": bool(start.any()
                          and abs(float(table_z[start].mean())
                                  - runtime.key_weight_N)
                          < 0.3 * runtime.key_weight_N
-                         and rise > 50.0 and both > 0.98),
+                         and rise > 50.0
+                         and both is not None and both > 0.98),
             "table_support_at_start_N": float(table_z[start].mean()),
             "key_weight_N": runtime.key_weight_N,
             "lift_mm": rise,
             "both_pads_loaded_fraction_while_carried": both}
 
     turned = float(q[-1] - q[0])
-    peak_seat_tau = float(tau[seated & inserted].max()) if (
-        seated & inserted).any() else 0.0
+    seating_samples = seated & inserted
+    peak_seat_tau = (float(tau[seating_samples].max())
+                     if seating_samples.any() else None)
     checks["screw_tightened"] = {
         "pass": bool(seated.any() and q[-1] >= -1.0
                      and turned >= th.turn_min_deg
                      and abs(z[-1]) < th.head_rise_tolerance_m
+                     and peak_seat_tau is not None
                      and peak_seat_tau >= th.drive_torque_min_Nm),
         "turned_deg": turned, "turned_min_deg": th.turn_min_deg,
         "final_angle_deg": float(q[-1]),
         "head_rise_mm": float(z[-1] / MM),
-        "seating_drive_torque_mNm": peak_seat_tau * 1000.0,
+        "seating_drive_torque_mNm": (
+            peak_seat_tau * 1000.0 if peak_seat_tau is not None else None),
+        "seating_drive_torque_status": (
+            "measured" if peak_seat_tau is not None else "not_measured"),
+        "seating_sample_count": int(seating_samples.sum()),
         "seating_torque_min_mNm": th.drive_torque_min_Nm * 1000.0}
 
     if runtime._probe_complete:
@@ -91,14 +131,15 @@ def _allen_runtime_report(runtime, timestamp):
         unsupported.append("stationary_under_small_torque: post-policy two-way probe not run")
 
     driving = inserted & (tau >= th.drive_contact_min_Nm)
-    pads_on = float(np.mean(
+    pads_on = (float(np.mean(
         (pads[driving, 0] > 0.5) & (pads[driving, 1] > 0.5)
-    )) if driving.any() else 0.0
+    )) if driving.any() else None)
     out = ~inserted
     rot_out = float(np.abs(np.diff(q))[out[1:] & out[:-1]].sum())
     checks["turned_by_the_tool_in_hand"] = {
-        "pass": bool(driving.any() and pads_on > 0.98
-                     and float(tau.max()) > th.drive_contact_min_Nm
+        "pass": bool(driving.any() and pads_on is not None
+                      and pads_on > 0.98
+                      and float(tau.max()) > th.drive_contact_min_Nm
                      and float(robot_screw.max()) < th.contact_free_N
                      and rot_out < 2.0),
         "both_pads_loaded_fraction_while_driving": pads_on,
@@ -129,16 +170,19 @@ def _allen_runtime_report(runtime, timestamp):
         float((rows[last_engaged + 1].key_end_world[2]
                - (runtime.head_top_z_m
                   + rows[last_engaged + 1].screw_head_rise_m)) / MM)
-        if last_engaged is not None and last_engaged + 1 < len(rows) else -np.inf)
+        if last_engaged is not None and last_engaged + 1 < len(rows) else None)
     final_distance = float(
         np.linalg.norm(rows[-1].key_end_world[:2] - runtime.screw_xy) / MM)
     checks["key_off_screw"] = {
-        "pass": bool(after.any()
-                     and float(key_screw[after].max()) < th.contact_free_N
+        "pass": bool(after.any() and rise_after is not None
+                      and float(key_screw[after].max()) < th.contact_free_N
                      and rise_after > 10.0 and final_distance > 30.0),
         "key_screw_contact_after_extract_max_N": (
             float(key_screw[after].max()) if after.any() else None),
         "key_end_above_head_after_extract_mm": rise_after,
+        "key_end_above_head_status": (
+            "measured" if rise_after is not None else "not_measured"),
+        "post_extract_sample_count": int(after.sum()),
         "key_end_distance_from_screw_axis_final_mm": final_distance}
 
     final_window = t >= t[-1] - max(th.stop_duration_s, 0.4)
@@ -174,13 +218,17 @@ def _allen_runtime_report(runtime, timestamp):
         else np.zeros(len(rows), bool))
     contact_after = (
         float((robot_key + robot_screw)[release_mask].max())
-        if release_mask.any() else np.inf)
+        if release_mask.any() else None)
     checks["released_and_clear"] = {
         "pass": bool(released and retreat >= th.retreat_min_m
-                     and contact_after < th.contact_free_N),
+                     and contact_after is not None
+                      and contact_after < th.contact_free_N),
         "tcp_moved_from_release_mm": retreat / MM,
         "min_move_mm": th.retreat_min_m / MM,
-        "robot_contact_after_release_max_N": contact_after}
+        "robot_contact_after_release_max_N": contact_after,
+        "robot_contact_after_release_status": (
+            "measured" if contact_after is not None else "not_measured"),
+        "post_release_sample_count": int(release_mask.sum())}
     still = (0.0 if runtime._still_since is None
              else rows[-1].timestamp - runtime._still_since)
     checks["robot_stopped"] = {

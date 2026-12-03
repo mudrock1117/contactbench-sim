@@ -448,11 +448,13 @@ class ClosedLoopPolicyEnv:
         return report
 
     def _run_evaluator(self):
+        from .evaluation import validate_evaluation_report
+
         report = dict(self.evaluator(self.scene, self.rig, self.t))
         for key in ("success", "strict_success", "physical_success"):
             if key in report and not isinstance(report[key], (bool, type(None))):
                 raise ValueError(f"evaluator {key} must be bool or None")
-        return report
+        return validate_evaluation_report(report)
 
     def _finish_collection(self, outcome):
         collector, self.collector = self.collector, None
