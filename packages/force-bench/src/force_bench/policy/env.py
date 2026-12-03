@@ -492,14 +492,16 @@ class ClosedLoopPolicyEnv:
     def evaluate(self, *, run_post_policy_probe=False, run_geometry_qa=False,
                  evaluation_context="final"):
         """Run independent QA with explicit partial/final verdict semantics."""
-    
+
         evaluation_context=str(evaluation_context)
         if evaluation_context not in ("partial","final"):
             raise ValueError("evaluation_context must be partial or final")
+        strict_requested = (
+            self.config.enable_strict_qa and evaluation_context == "final")
         run_post_policy_probe = (
-            bool(run_post_policy_probe) or self.config.enable_strict_qa)
+            bool(run_post_policy_probe) or strict_requested)
         run_geometry_qa = (
-            bool(run_geometry_qa) or self.config.enable_strict_qa)
+            bool(run_geometry_qa) or strict_requested)
         if self.task_physics is not None:
             self.task_physics.freeze_policy_end()
         if run_post_policy_probe:
