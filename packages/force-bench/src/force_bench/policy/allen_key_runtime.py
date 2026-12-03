@@ -152,6 +152,7 @@ class AllenKeyPolicyRuntime:
         self._probe_complete = False
         self._geometry_report = None
         self._probe_geometry_report = None
+        self.evaluation_context = "partial"
         self.policy_end_history_index = None
         self.policy_end_timestamp = None
         self.policy_end_state = None
