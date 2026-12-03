@@ -44,7 +44,8 @@ def test_absolute_world_targets_are_invariant_to_execution_horizon(execution_hor
     # Online conversion is performed once at replan using one measured anchor.
     relative = np.stack([
         encode_eef_action(
-            RELATIVE_ACTION_REPRESENTATION, actual_anchor, target, action[9])
+            RELATIVE_ACTION_REPRESENTATION, anchor_world=actual_anchor,
+            target_world=target, gripper_width_m=action[9])
         for action, target in zip(absolute, targets)
     ])
     recovered = [
@@ -58,9 +59,13 @@ def test_absolute_world_targets_are_invariant_to_execution_horizon(execution_hor
 def test_absolute_labels_do_not_depend_on_recorded_anchor():
     target = _pose((0.48, 0.02, 0.13), 0.3)
     a = encode_eef_action(
-        ABSOLUTE_ACTION_REPRESENTATION, _pose((0.1, 0.2, 0.3)), target, 0.021)
+        ABSOLUTE_ACTION_REPRESENTATION,
+        anchor_world=_pose((0.1, 0.2, 0.3)),
+        target_world=target, gripper_width_m=0.021)
     b = encode_eef_action(
-        ABSOLUTE_ACTION_REPRESENTATION, _pose((0.7, -0.2, 0.1)), target, 0.021)
+        ABSOLUTE_ACTION_REPRESENTATION,
+        anchor_world=_pose((0.7, -0.2, 0.1)),
+        target_world=target, gripper_width_m=0.021)
     np.testing.assert_array_equal(a, b)
 
 
