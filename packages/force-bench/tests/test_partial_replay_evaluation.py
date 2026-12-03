@@ -1,0 +1,99 @@
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from force_bench.policy.evaluation import (
+    _allen_runtime_report, nonfinite_report_metrics,
+    validate_evaluation_report)
+
+
+def _short_runtime(*, drive_torque=0.0):
+    pose = np.eye(4)
+    row = SimpleNamespace(
+        timestamp=1 / 60,
+        screw_angle_rad=np.radians(-615.4),
+        screw_head_rise_m=0.004,
+        drive_torque_Nm=drive_torque,
+        pad_forces_N=(0.0, 0.0),
+        inserted=False,
+        seated=False,
+        key_table_force_N=0.0,
+        key_table_vertical_N=0.0268,
+        key_block_force_N=0.0,
+        key_screw_force_N=0.0,
+        robot_key_force_N=0.0,
+        robot_screw_force_N=0.0,
+        tool_com_z_m=0.1,
+        flats_error_deg=0.0,
+        radial_error_m=0.0,
+        key_end_world=np.array([0.12, 0.12, 0.1]),
+        tool_world=pose.copy(),
+        tcp_world=pose.copy(),
+        tool_linear_speed_m_s=0.0,
+        key_flat_cos=1.0,
+        key_lowest_z_m=0.0,
+        robot_max_link_speed_m_s=0.0,
+    )
+    thresholds = SimpleNamespace(
+        turn_min_deg=30.0,
+        head_rise_tolerance_m=0.001,
+        drive_torque_min_Nm=0.024,
+        drive_contact_min_Nm=0.003,
+        probe_max_rotation_deg=1.0,
+        probe_torque_Nm=0.003,
+        flats_error_deg=10.0,
+        radial_error_m=0.002,
+        contact_free_N=0.01,
+        stop_duration_s=0.4,
+        retreat_min_m=0.03,
+    )
+    return SimpleNamespace(
+        history=[row], thresholds=thresholds, in_hand=True,
+        key_weight_N=0.0268, _probe_complete=False, _probe_windows=[],
+        head_top_z_m=0.096, screw_xy=np.array([0.0, 0.0]),
+        _initial_tool_xy=np.array([0.0, 0.0]),
+        geometry=SimpleNamespace(table_z_m=0.0),
+        _release_tcp=None, _release_timestamp=None, _still_since=None,
+        _geometry_report=None, events=[],
+    )
+
+
+def test_short_replay_unmeasured_metrics_are_null_and_strict_json():
+    report = _allen_runtime_report(_short_runtime(), 1 / 60)
+    tightened = report["checks"]["screw_tightened"]
+    extracted = report["checks"]["key_off_screw"]
+    released = report["checks"]["released_and_clear"]
+    assert tightened["seating_drive_torque_mNm"] is None
+    assert tightened["seating_drive_torque_status"] == "not_measured"
+    assert tightened["seating_sample_count"] == 0
+    assert extracted["key_end_above_head_after_extract_mm"] is None
+    assert extracted["key_end_above_head_status"] == "not_measured"
+    assert released["robot_contact_after_release_max_N"] is None
+    assert released["robot_contact_after_release_status"] == "not_measured"
+    assert report["strict_success"] is None
+    validate_evaluation_report(report)
+    json.dumps(report, allow_nan=False)
+
+
+def test_real_nonfinite_physical_metrics_report_exact_paths():
+    report = {
+        "checks": {"torque": np.float64(np.nan)},
+        "nested": [np.array([1.0, np.inf])],
+    }
+    invalid = nonfinite_report_metrics(report)
+    assert [path for path, _ in invalid] == [
+        "$.checks.torque", "$.nested[0][1]"]
+    with pytest.raises(ValueError, match=r"\$\.checks\.torque=nan"):
+        validate_evaluation_report(report)
+
+
+def test_finite_numpy_metrics_are_preserved_without_coercion():
+    values = np.array([0.0, 0.024, 1.0], dtype=np.float32)
+    report = {"metric": np.float64(0.024), "history": values}
+    returned = validate_evaluation_report(report)
+    assert returned is report
+    assert returned["metric"] == np.float64(0.024)
+    np.testing.assert_array_equal(returned["history"], values)
+
