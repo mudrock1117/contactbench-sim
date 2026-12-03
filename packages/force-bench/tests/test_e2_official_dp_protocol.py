@@ -318,5 +318,9 @@ def test_real_e2_yaml_hydra_dataset_integration(tmp_path,monkeypatch):
     OmegaConf.resolve(legacy_cfg)
     legacy_from_yaml=hydra.utils.instantiate(legacy_cfg.task.dataset)
     assert legacy_from_yaml.timing.sampling_protocol==CAUSAL_PROTOCOL_LEGACY
-    with pytest.raises(ValueError,match="matched 0 episodes"):
+    from hydra.errors import InstantiationException
+    with pytest.raises(
+            InstantiationException,match="matched 0 episodes") as exc_info:
         hydra.utils.instantiate(cfg.task.dataset,episode_id="missing")
+    assert isinstance(exc_info.value.__cause__,ValueError)
+    assert "matched 0 episodes" in str(exc_info.value.__cause__)
