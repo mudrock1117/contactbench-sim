@@ -94,6 +94,7 @@ class ActionResult:
     target_tcp: np.ndarray | None = None
     clipped: bool = False
     reason: str | None = None
+    diagnostics: dict = field(default_factory=dict)
 
 
 class JointPositionActionAdapter:
@@ -111,7 +112,12 @@ class JointPositionActionAdapter:
         target = np.clip(action, lower, upper)
         self.rig.control.joint_target_q.assign(
             np.concatenate((target, self.rig.control.joint_target_q.numpy()[9:])))
-        return ActionResult(True, target.copy(), clipped=not np.array_equal(target, action))
+        return ActionResult(
+            True, target.copy(), clipped=not np.array_equal(target, action),
+            diagnostics={
+                "requested_joint_target": action.copy(),
+                "executed_joint_target": target.copy(),
+                "joint_clip": (target - action).copy()})
 
 
 class EndEffectorActionAdapter:
@@ -152,8 +158,12 @@ class EndEffectorActionAdapter:
         if action.shape != (7,) or not np.isfinite(action).all():
             return ActionResult(False, None, reason="end-effector action must be finite shape [7]")
         cfg = self.config
-        translation = np.clip(action[:3], -cfg.max_translation_m, cfg.max_translation_m)
-        rotation = action[3:6].copy()
+        requested_translation = action[:3].copy()
+        requested_rotation = action[3:6].copy()
+        translation = np.clip(
+            requested_translation, -cfg.max_translation_m,
+            cfg.max_translation_m)
+        rotation = requested_rotation.copy()
         angle = np.linalg.norm(rotation)
         if angle > cfg.max_rotation_rad:
             rotation *= cfg.max_rotation_rad / angle
@@ -179,9 +189,20 @@ class EndEffectorActionAdapter:
                  and np.all(q_solution[:7] >= lower) and np.all(q_solution[:7] <= upper))
         if not valid:
             self.rig.ik.joint_q.assign(seed)
-            return ActionResult(False, None, target_tcp=target, clipped=clipped,
-                                reason=f"IK failed: position_error={position_error:.6g} m, "
-                                       f"rotation_error={rotation_error:.6g} rad")
+            return ActionResult(
+                False, None, target_tcp=target, clipped=clipped,
+                reason=f"IK failed: position_error={position_error:.6g} m, "
+                       f"rotation_error={rotation_error:.6g} rad",
+                diagnostics={
+                    "requested_translation_m": requested_translation,
+                    "applied_translation_m": translation.copy(),
+                    "translation_clip_m": translation - requested_translation,
+                    "requested_rotation_vector_rad": requested_rotation,
+                    "applied_rotation_vector_rad": rotation.copy(),
+                    "rotation_clip_rad": rotation - requested_rotation,
+                    "ik_position_error_m": position_error,
+                    "ik_rotation_error_rad": rotation_error,
+                    "requested_gripper_width_m": float(action[6])})
         previous = self.rig.control.joint_target_q.numpy().copy()
         max_step = np.asarray(cfg.joint_velocity_limit_rad_s) * float(control_dt)
         arm = np.clip(q_solution[:7], previous[:7] - max_step, previous[:7] + max_step)
@@ -191,5 +212,24 @@ class EndEffectorActionAdapter:
         target_q[7:9] = width / 2.0
         self.rig.control.joint_target_q.assign(target_q)
         clipped |= not np.allclose(arm, q_solution[:7], rtol=0.0, atol=0.0)
-        return ActionResult(True, target_q[:9].copy(), target_tcp=target, clipped=clipped)
+        actual_width = float(
+            np.sum(self.rig.s0.joint_q.numpy()[7:9]))
+        return ActionResult(
+            True, target_q[:9].copy(), target_tcp=target, clipped=clipped,
+            diagnostics={
+                "requested_translation_m": requested_translation,
+                "applied_translation_m": translation.copy(),
+                "translation_clip_m": translation - requested_translation,
+                "requested_rotation_vector_rad": requested_rotation,
+                "applied_rotation_vector_rad": rotation.copy(),
+                "rotation_clip_rad": rotation - requested_rotation,
+                "requested_tcp_world": target.copy(),
+                "ik_position_error_m": position_error,
+                "ik_rotation_error_rad": rotation_error,
+                "ik_joint_solution": q_solution[:7].copy(),
+                "executed_joint_target": arm.copy(),
+                "joint_velocity_clip_rad": arm - q_solution[:7],
+                "requested_gripper_width_m": width,
+                "actual_gripper_width_m": actual_width,
+                "gripper_width_error_m": actual_width - width})
 

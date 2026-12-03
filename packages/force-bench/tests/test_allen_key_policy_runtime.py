@@ -1,0 +1,180 @@
+"""Static/synthetic regressions for Allen-key policy physics."""
+from types import SimpleNamespace
+import inspect
+
+import numpy as np
+import pytest
+
+from force_bench.policy.allen_key_runtime import (
+    AllenKeyPolicyRuntime, AllenKeyPolicyThresholds)
+from force_bench.policy.evaluation import AllenKeyPolicyEvaluator
+from force_bench.robot.actions import ActionResult
+from force_bench.robot.eef_control import RelativeEEF10DActionAdapter
+
+
+class Array:
+    def __init__(self, value):
+        self.value = np.asarray(value, float).copy()
+    def numpy(self):
+        return self.value.copy()
+    def assign(self, value):
+        self.value = np.asarray(value, float).copy()
+
+
+class Solver:
+    def __init__(self):
+        self.notifications = 0
+    def notify_model_changed(self, flag):
+        self.notifications += 1
+
+
+class Thread:
+    dq = 0
+    def __init__(self):
+        self.preload = 0.0
+        self.calls = []
+        self.probe = 0.0
+    def set_preload(self, value, angle):
+        self.preload = float(value)
+        self.calls.append((float(value), float(angle)))
+
+
+def _thresholds():
+    return AllenKeyPolicyThresholds(
+        turn_min_deg=600.0, seat_angle_tolerance_deg=0.6,
+        head_rise_tolerance_m=0.0002, drive_torque_min_Nm=0.024,
+        drive_contact_min_Nm=0.003, contact_free_N=0.01,
+        insertion_depth_m=0.002, radial_error_m=0.001,
+        flats_error_deg=15.0, preload_fraction=0.7,
+        preload_min_Nm=0.0, preload_max_Nm=0.04,
+        preload_release_deg=10.0, probe_torque_Nm=0.005,
+        probe_window_s=1.0, probe_max_rotation_deg=1.0,
+        retreat_min_m=0.05, stop_speed_m_s=0.005,
+        stop_duration_s=0.4)
+
+
+def _mechanism():
+    runtime = object.__new__(AllenKeyPolicyRuntime)
+    runtime.rig = SimpleNamespace(
+        fps=60.0,
+        model=SimpleNamespace(joint_target_ke=Array(
+            [0, 0, 0, 0, 0, 0, 0, 8000, 8000])),
+        solver=Solver())
+    runtime.thread = Thread()
+    runtime.mode = "tighten"
+    runtime.finger_ke_base = np.array([8000.0, 8000.0])
+    runtime.finger_ke_scale_target = 1.25
+    runtime.notify_flag = object()
+    runtime.thresholds = _thresholds()
+    runtime.events = []
+    runtime._stiffness_scale = 1.0
+    runtime._stiffness_dirty = False
+    runtime._preload_peak_torque = 0.0
+    runtime._preload_anchor_angle = None
+    return runtime
+
+
+def test_fixed_chunk_anchor_does_not_change_between_actions():
+    class Base:
+        def __init__(self):
+            self.pose = np.eye(4)
+        def actual_tcp_transform(self):
+            return self.pose.copy()
+        def apply(self, action, *, control_dt):
+            return ActionResult(True, np.zeros(9))
+    adapter = object.__new__(RelativeEEF10DActionAdapter)
+    adapter.base = Base()
+    adapter.anchor = None
+    first = adapter.set_chunk_anchor(1.0)
+    action = np.array([0.001, 0, 0, 1, 0, 0, 0, 1, 0, 0.04])
+    adapter.apply(action, control_dt=1/12)
+    adapter.base.pose[:3, 3] = [0.01, 0, 0]
+    adapter.apply(action, control_dt=1/12)
+    np.testing.assert_array_equal(adapter.anchor.world_from_tcp,
+                                  first.world_from_tcp)
+    assert adapter.anchor.timestamp == 1.0
+
+
+def test_stiffness_ramps_and_restores_without_accumulation():
+    runtime = _mechanism()
+    active = SimpleNamespace(
+        seated=True, inserted=True, loading=True, timestamp=1.0)
+    for _ in range(12):
+        runtime._update_stiffness(active)
+    assert runtime._stiffness_scale == pytest.approx(1.25)
+    np.testing.assert_allclose(
+        runtime.rig.model.joint_target_ke.numpy()[7:9], 10000.0)
+    inactive = SimpleNamespace(
+        seated=False, inserted=False, loading=False, timestamp=2.0)
+    for _ in range(12):
+        runtime._update_stiffness(inactive)
+    assert runtime._stiffness_scale == pytest.approx(1.0)
+    runtime.restore()
+    np.testing.assert_allclose(
+        runtime.rig.model.joint_target_ke.numpy()[7:9], 8000.0)
+
+
+def test_preload_requires_measured_seated_inserted_drive_load():
+    runtime = _mechanism()
+    no_load = SimpleNamespace(
+        seated=True, inserted=True, loading=False,
+        drive_torque_Nm=0.03, screw_angle_rad=0.0, timestamp=1.0)
+    runtime._update_preload(no_load)
+    assert runtime.thread.calls == []
+    loaded = SimpleNamespace(
+        seated=True, inserted=True, loading=True,
+        drive_torque_Nm=0.03, screw_angle_rad=0.0, timestamp=1.1)
+    runtime._update_preload(loaded)
+    assert runtime.thread.preload == pytest.approx(0.021)
+    reverse = SimpleNamespace(
+        seated=False, inserted=False, loading=False,
+        drive_torque_Nm=0.0, screw_angle_rad=np.radians(-11),
+        timestamp=2.0)
+    runtime._update_preload(reverse)
+    assert runtime.thread.preload == 0.0
+
+
+def test_reset_clears_all_policy_history():
+    runtime = _mechanism()
+    runtime.history = [object()]
+    runtime.body_q_history = [object()]
+    runtime.body_qd_history = [object()]
+    runtime._probe_windows = [object()]
+    runtime.reset()
+    assert runtime.history == []
+    assert runtime.body_q_history == []
+    assert runtime.body_qd_history == []
+    assert runtime._probe_windows == []
+    assert runtime._geometry_report is None
+
+
+def test_missing_strict_evidence_cannot_report_success():
+    evaluator = AllenKeyPolicyEvaluator()
+    rig = SimpleNamespace(policy_physics=SimpleNamespace(
+        enabled=True, history=[]))
+    result = evaluator(None, rig, 0.0)
+    assert result["strict_success"] is None
+    assert result["success"] is None
+    assert result["unsupported_checks"]
+
+
+def test_policy_observation_excludes_privileged_physics():
+    from force_bench.policy.env import ClosedLoopPolicyEnv
+    source = inspect.getsource(ClosedLoopPolicyEnv.observe)
+    assert "policy_physics" not in source
+    assert "physical_state" not in source
+
+
+def test_policy_runtime_never_calls_captured_expert_callbacks():
+    source = inspect.getsource(AllenKeyPolicyRuntime)
+    assert "control_cb" not in source
+    assert "extra_cb" not in source
+
+
+def test_policy_physics_and_strict_qa_are_opt_in():
+    from force_bench.policy.env import PolicyEnvConfig
+    config = PolicyEnvConfig()
+    assert config.enable_task_physics is False
+    assert config.enable_strict_qa is False
+    with pytest.raises(ValueError, match="requires task physics"):
+        PolicyEnvConfig(enable_strict_qa=True)
