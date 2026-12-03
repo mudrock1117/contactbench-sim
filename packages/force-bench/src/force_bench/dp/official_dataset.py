@@ -155,7 +155,7 @@ def instantiate_evaluation_dataset(dataset_config, split):
 
 
 class ContactBenchOfficialDPDataset(BaseImageDataset):
-    """Official DP tensors with episode-disjoint splits and fixed-anchor 10D EEF."""
+    """Official DP tensors with episode-disjoint splits and explicit 10D EEF semantics.\n\n    Agent history remains current-anchor-relative. Action labels are selected\n    by action_representation and are never inferred from numeric ranges.\n    """
 
     REQUIRED = (
         "action_anchor_tcp_pose_world_xyzw",
