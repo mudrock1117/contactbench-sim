@@ -323,8 +323,8 @@ class ClosedLoopPolicyEnv:
             return None
         return self.task_physics.latest
 
-    def step(self, action):
-        if self.config.action_type=="eef_absolute_10d":
+    def step(self, action, *, _from_chunk=False):
+        if self.config.action_type=="eef_absolute_10d" and not _from_chunk:
             raise RuntimeError(
                 "absolute EEF actions require replan()/step_next(); direct step() "
                 "would bypass fixed-chunk world-target conversion")
@@ -438,7 +438,7 @@ class ClosedLoopPolicyEnv:
     def step_next(self):
         """Execute exactly the next action from the current prediction chunk."""
         absolute_index=self._absolute_next
-        result=self.step(self.chunk_executor.pop())
+        result=self.step(self.chunk_executor.pop(),_from_chunk=True)
         if self._absolute_chunk is not None:
             observation,reward,terminated,truncated,info=result
             raw=self._absolute_chunk["raw"][absolute_index]
