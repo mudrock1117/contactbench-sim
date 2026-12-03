@@ -5,6 +5,7 @@ import torch
 from .official import validate_checkpoint_contract, workspace_from_yaml
 from .transport import receive_arrays, send_arrays
 from .diagnostics import model_state_fingerprint, predict_with_seed
+from .official_contract import action_representation_from_contract
 
 def main(argv=None):
     p=argparse.ArgumentParser(description="Pinned official DP inference server")
@@ -20,10 +21,13 @@ def main(argv=None):
     agent_shape=tuple(ws.cfg.shape_meta.obs.agent_pos.shape)
     action_dim=int(ws.cfg.shape_meta.action.shape[0])
     fingerprint=model_state_fingerprint(policy)
+    action_representation=action_representation_from_contract(
+        checkpoint_state["contract"])
     print(json.dumps({"event":"ready","implementation":"real-stanford/diffusion_policy@5ba07ac",
                       "host":a.host,"port":a.port,"n_action_steps":action_steps,
                       "inference_model":checkpoint_state["inference_model"],
-                      "legacy_contract":checkpoint_state["legacy_contract"]}),flush=True)
+                      "legacy_contract":checkpoint_state["legacy_contract"],
+                      "action_representation":action_representation}),flush=True)
     with socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
         listener.bind((a.host,a.port)); listener.listen(1)
@@ -40,6 +44,21 @@ def main(argv=None):
                             if expected!=actual:
                                 raise ValueError(
                                     f"checkpoint task {actual!r} cannot serve {expected!r}")
+                        requested_representation = (
+                            bytes(request["expected_action_representation"]).decode()
+                            if "expected_action_representation" in request
+                            else None)
+                        if requested_representation is None:
+                            if action_representation.endswith(
+                                    "world_absolute_eef_xyz_rot6d_absolute_gripper_width_m"):
+                                raise ValueError(
+                                    "absolute-action checkpoint requires an explicit "
+                                    "client action representation")
+                        elif requested_representation != action_representation:
+                            raise ValueError(
+                                f"checkpoint action representation "
+                                f"{action_representation!r} cannot serve "
+                                f"{requested_representation!r}")
                         raw_image=np.asarray(request["rgb_wrist"])
                         raw_agent=np.asarray(request["proprio"])
                         if raw_image.shape!=(obs_steps,*image_shape):
@@ -58,7 +77,10 @@ def main(argv=None):
                         action=result["action"][0].cpu().numpy()
                         if action.shape!=(action_steps,action_dim) or not np.isfinite(action).all():
                             raise RuntimeError(f"invalid official action output {action.shape}")
-                        response={"actions":action}
+                        response={
+                            "actions":action,
+                            "action_representation":np.frombuffer(
+                                action_representation.encode(),dtype=np.uint8)}
                         if bool(request.get("return_details",np.asarray(False)).item()):
                             response["action_pred"]=result["action_pred"][0].cpu().numpy()
                             response["model_sha256"]=np.frombuffer(
