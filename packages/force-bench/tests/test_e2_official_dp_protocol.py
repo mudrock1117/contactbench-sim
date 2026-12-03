@@ -231,15 +231,22 @@ def _official_episode(root, episode_id, seed):
         attachments={"rgb/wrist":rgb_dir})
 
 
-def _official_manifest(path, train_episode, validation_episode):
+def _official_manifest(path, train_episode, validation_episode, *,
+                       other_train=None, test_episode=None):
+    def entry(episode):
+        metadata=json.loads((episode/"metadata.json").read_text())
+        return {"path":episode.name,
+                "episode_id":metadata["episode_id"],
+                "seed":metadata["seed"]}
+    train=[entry(train_episode)]
+    if other_train is not None:
+        train.append(entry(other_train))
     manifest={
         "version":1,"task":"tighten_screw_with_allen_key_from_table",
         "splits":{
-            "train":[{"path":train_episode.name,"episode_id":train_episode.name,
-                      "seed":26}],
-            "validation":[{"path":validation_episode.name,
-                           "episode_id":validation_episode.name,"seed":34}],
-            "test":[]}}
+            "train":train,
+            "validation":[entry(validation_episode)],
+            "test":[] if test_episode is None else [entry(test_episode)]}}
     path.write_text(json.dumps(manifest))
     return path
 
@@ -251,8 +258,12 @@ def test_real_e2_yaml_hydra_dataset_integration(tmp_path,monkeypatch):
     from torch.utils.data import DataLoader
 
     train=_official_episode(tmp_path,"seed26",26)
+    other_train=_official_episode(tmp_path,"seed27",27)
     validation=_official_episode(tmp_path,"seed34",34)
-    manifest=_official_manifest(tmp_path/"split.json",train,validation)
+    test_episode=_official_episode(tmp_path,"seed35",35)
+    manifest=_official_manifest(
+        tmp_path/"split.json",train,validation,
+        other_train=other_train,test_episode=test_episode)
     monkeypatch.setenv("TB_DP_DATA",str(tmp_path))
     monkeypatch.setenv("TB_DP_SPLIT_MANIFEST",str(manifest))
     monkeypatch.setenv("TB_DP_EPISODE_ID","seed26")
@@ -308,7 +319,36 @@ def test_real_e2_yaml_hydra_dataset_integration(tmp_path,monkeypatch):
     full_cfg=OmegaConf.load(config_dir/"official_allen_key_d3_v2.yaml")
     OmegaConf.resolve(full_cfg)
     full_dataset=hydra.utils.instantiate(full_cfg.task.dataset)
-    assert {path.name for path in full_dataset.episode_paths}=={"seed26"}
+    assert {path.name for path in full_dataset.episode_paths}=={
+        "seed26","seed27"}
+
+    from force_bench.dp.evaluate_official_trajectory import _select_episode
+    from force_bench.dp.official_dataset import (
+        ContactBenchOfficialDPDataset,instantiate_evaluation_dataset)
+    config_before=OmegaConf.to_container(
+        cfg.task.dataset,resolve=True)
+    train_eval=instantiate_evaluation_dataset(cfg.task.dataset,"train")
+    assert [path.name for path in train_eval.episode_paths]==["seed26"]
+    _,train_item=_select_episode(train_eval,"seed26")
+    assert train_item["episode"].metadata["episode_id"]=="seed26"
+    with pytest.raises(ValueError,match="matched 0 episodes"):
+        _select_episode(train_eval,"seed27")
+
+    validation_eval=instantiate_evaluation_dataset(
+        cfg.task.dataset,"validation")
+    _,validation_item=_select_episode(validation_eval,"seed34")
+    assert validation_item["episode"].metadata["episode_id"]=="seed34"
+    assert validation_eval.episode_id_filter is None
+    test_eval=instantiate_evaluation_dataset(cfg.task.dataset,"test")
+    _,test_item=_select_episode(test_eval,"seed35")
+    assert test_item["episode"].metadata["episode_id"]=="seed35"
+    assert test_eval.episode_id_filter is None
+    assert train_eval.dataset_identity!=validation_eval.dataset_identity
+    assert validation_eval.dataset_identity!=test_eval.dataset_identity
+    with pytest.raises(ValueError,match="matched 0 episodes"):
+        _select_episode(validation_eval,"missing")
+    assert OmegaConf.to_container(
+        cfg.task.dataset,resolve=True)==config_before
 
     from force_bench.dp.official_dataset import ContactBenchOfficialDPDataset
     legacy=ContactBenchOfficialDPDataset(
@@ -318,6 +358,9 @@ def test_real_e2_yaml_hydra_dataset_integration(tmp_path,monkeypatch):
     OmegaConf.resolve(legacy_cfg)
     legacy_from_yaml=hydra.utils.instantiate(legacy_cfg.task.dataset)
     assert legacy_from_yaml.timing.sampling_protocol==CAUSAL_PROTOCOL_LEGACY
+    legacy_eval=instantiate_evaluation_dataset(
+        legacy_cfg.task.dataset,"train")
+    assert legacy_eval.timing.sampling_protocol==CAUSAL_PROTOCOL_LEGACY
     from hydra.errors import InstantiationException
     with pytest.raises(
             InstantiationException,match="matched 0 episodes") as exc_info:
