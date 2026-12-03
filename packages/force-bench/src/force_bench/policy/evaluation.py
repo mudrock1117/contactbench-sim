@@ -92,6 +92,7 @@ def _allen_runtime_report(runtime, timestamp):
             "both_pads_loaded_fraction_while_held":both,
             "table_contact_in_air_max_N":air_contact}
         if both is None or air_contact is None:
+            checks["picked_up_from_table"]["pass"]=None
             unsupported.append("picked_up_from_table: holding window unavailable")
     else:
         start=t<=t[0]+0.2
@@ -111,6 +112,7 @@ def _allen_runtime_report(runtime, timestamp):
             "both_pads_loaded_fraction_while_held":both,
             "table_contact_in_air_max_N":air_contact}
         if both is None or air_contact is None:
+            checks["picked_up_from_table"]["pass"]=None
             unsupported.append("picked_up_from_table: pickup/holding window unavailable")
 
     turned=float(q[-1]-q[0])
@@ -128,6 +130,7 @@ def _allen_runtime_report(runtime, timestamp):
         "seating_sample_count":int(seating.sum()),
         "seating_torque_min_mNm":th.drive_torque_min_Nm*1000.0}
     if peak_seat is None:
+        checks["screw_tightened"]["pass"]=None
         unsupported.append("screw_tightened: seating torque not measured")
 
     if runtime._probe_complete:
@@ -195,6 +198,7 @@ def _allen_runtime_report(runtime, timestamp):
         "post_extract_sample_count":int(post_extract.sum()),
         "key_end_distance_from_screw_axis_final_mm":final_distance}
     if extract is None:
+        checks["key_off_screw"]["pass"]=None
         unsupported.append("key_off_screw: final extraction not measured")
 
     release=events["events"]["tool_release"]["index"]
@@ -226,6 +230,7 @@ def _allen_runtime_report(runtime, timestamp):
         "key_speed_final_mm_s":(
             None if max_tool_speed is None else max_tool_speed/MM)}
     if not placed.any() or release_height is None:
+        checks["key_returned_to_table"]["pass"]=None
         unsupported.append("key_returned_to_table: release/stable placement evidence missing")
 
     clear=window_mask("post_release_clear")
@@ -242,6 +247,7 @@ def _allen_runtime_report(runtime, timestamp):
         "min_move_mm":th.retreat_min_m/MM,
         "robot_contact_clear_window_max_N":contact_after}
     if not clear.any() or retreat is None:
+        checks["released_and_clear"]["pass"]=None
         unsupported.append("released_and_clear: clear/still window unavailable")
 
     still_index=events["events"]["placed_and_still_start"]["index"]
@@ -264,6 +270,7 @@ def _allen_runtime_report(runtime, timestamp):
             0.0 if runtime._still_since is None
             else rows[-1].timestamp-runtime._still_since)}
     if max_speed is None:
+        checks["robot_stopped"]["pass"]=None
         unsupported.append("robot_stopped: finite-difference stable window unavailable")
 
     geometry=runtime._geometry_report
@@ -301,11 +308,13 @@ def _allen_runtime_report(runtime, timestamp):
         required_integrity.extend(
             ("gel_pads_loaded","gel_coulomb_bounded","gel_probe_crosscheck"))
     required=list(required_task)+required_integrity
+    def check_entry(name):
+        return checks[name] if name in checks else integrity.get(name)
     measured=[name for name in required
-              if name in checks or name in integrity]
+              if check_entry(name) is not None
+              and isinstance(check_entry(name).get("pass"),bool)]
     failed=[name for name in measured
-            if not bool((checks if name in checks else integrity)[name].get(
-                "pass",False))]
+            if check_entry(name)["pass"] is False]
     missing=[name for name in required if name not in measured]
     unsupported.extend(f"{name}: required check not measured" for name in missing)
     unsupported=list(dict.fromkeys(unsupported))
