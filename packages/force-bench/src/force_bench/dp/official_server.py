@@ -4,6 +4,7 @@ import numpy as np
 import torch
 from .official import validate_checkpoint_contract, workspace_from_yaml
 from .transport import receive_arrays, send_arrays
+from .diagnostics import model_state_fingerprint, predict_with_seed
 
 def main(argv=None):
     p=argparse.ArgumentParser(description="Pinned official DP inference server")
@@ -18,6 +19,7 @@ def main(argv=None):
     image_shape=tuple(ws.cfg.shape_meta.obs.wrist_rgb.shape)
     agent_shape=tuple(ws.cfg.shape_meta.obs.agent_pos.shape)
     action_dim=int(ws.cfg.shape_meta.action.shape[0])
+    fingerprint=model_state_fingerprint(policy)
     print(json.dumps({"event":"ready","implementation":"real-stanford/diffusion_policy@5ba07ac",
                       "host":a.host,"port":a.port,"n_action_steps":action_steps}),flush=True)
     with socket.socket() as listener:
@@ -38,12 +40,25 @@ def main(argv=None):
                             raise ValueError(f"agent_pos {raw_agent.shape} != {(obs_steps,*agent_shape)}")
                         image=torch.as_tensor(raw_image,device=a.device).float().unsqueeze(0)/255.0
                         agent=torch.as_tensor(raw_agent,device=a.device).float().unsqueeze(0)
-                        with torch.inference_mode():
-                            result=policy.predict_action({"wrist_rgb":image,"agent_pos":agent})
+                        observation={"wrist_rgb":image,"agent_pos":agent}
+                        if "diagnostic_seed" in request:
+                            result=predict_with_seed(
+                                policy,observation,int(request["diagnostic_seed"].item()))
+                        else:
+                            with torch.inference_mode():
+                                result=policy.predict_action(observation)
                         action=result["action"][0].cpu().numpy()
                         if action.shape!=(action_steps,action_dim) or not np.isfinite(action).all():
                             raise RuntimeError(f"invalid official action output {action.shape}")
-                        send_arrays(conn,{"actions":action})
+                        response={"actions":action}
+                        if bool(request.get("return_details",np.asarray(False)).item()):
+                            response["action_pred"]=result["action_pred"][0].cpu().numpy()
+                            response["model_sha256"]=np.frombuffer(
+                                fingerprint["sha256"].encode(),dtype=np.uint8)
+                            response["normalizer_keys"]=np.frombuffer(
+                                json.dumps(fingerprint["normalizer_keys"]).encode(),
+                                dtype=np.uint8)
+                        send_arrays(conn,response)
                     except Exception as error:
                         send_arrays(conn,{"error":np.frombuffer(
                             f"{type(error).__name__}: {error}".encode(),dtype=np.uint8)})
