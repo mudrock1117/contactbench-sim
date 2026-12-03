@@ -176,3 +176,124 @@ def test_single_episode_config_does_not_confuse_per_epoch_and_global_steps():
                         "official_allen_key_single_episode_v2.yaml").read_text())
     assert cfg["training"]["num_epochs"]==1
     assert cfg["training"]["max_train_steps"] is None
+
+
+def _official_episode(root, episode_id, seed):
+    import hashlib
+    import imageio.v3 as iio
+    from pathlib import Path
+
+    rgb_dir=Path(root)/f".{episode_id}-rgb"
+    images=rgb_dir/"images"
+    images.mkdir(parents=True)
+    iio.imwrite(images/"000000.png",np.zeros((240,320,3),dtype=np.uint8))
+    np.save(rgb_dir/"timestamps.npy",np.asarray([0.0],dtype=np.float64))
+    np.save(rgb_dir/"poses.npy",
+            np.asarray([[0,0,0,0,0,0,1]],dtype=np.float64))
+    camera={
+        "name":"wrist","mount":"wrist_link","color_space":"RGB",
+        "dtype":"uint8","width":320,"height":240,"fov_deg":72.0}
+    (rgb_dir/"camera.json").write_text(json.dumps(camera))
+    hashed=[
+        rgb_dir/"timestamps.npy",rgb_dir/"poses.npy",rgb_dir/"camera.json",
+        images/"000000.png"]
+    manifest={"files_sha256":{
+        str(path.relative_to(rgb_dir)).replace("\\\\","/"):
+        hashlib.sha256(path.read_bytes()).hexdigest() for path in hashed}}
+    (rgb_dir/"manifest.json").write_text(json.dumps(manifest))
+
+    metadata={
+        "task":"tighten_screw_with_allen_key_from_table","seed":seed,
+        "source":"test","action_dim":9,
+        "observation_fields":[
+            {"name":"q","start":0,"stop":9,"privileged":False},
+            {"name":"qd","start":9,"stop":18,"privileged":False}],
+        "rgb":{"camera_names":["wrist"]}}
+    writer=EpisodeWriter(
+        root,metadata,np.zeros(18,dtype=np.float32),episode_id=episode_id)
+    pose=np.asarray([0,0,0,0,0,0,1],dtype=np.float32)
+    for index in range(100):
+        target=pose.copy()
+        target[0]=index*1e-5
+        writer.append(
+            np.zeros(9,dtype=np.float32),
+            np.full(18,index+1,dtype=np.float32),
+            timestamp=(index+1)/60,
+            extra={
+                "action_anchor_tcp_pose_world_xyzw":pose,
+                "action_tcp_target_world_xyzw":target,
+                "action_anchor_gripper_width_m":np.float32(0.04),
+                "action_gripper_width_m":np.float32(0.04),
+                "action_target_velocity":np.zeros(9,dtype=np.float32),
+                "action_feedforward":np.zeros(9,dtype=np.float32)})
+    return writer.finish(
+        outcome={"status":"success","success":True,"source":"test"},
+        attachments={"rgb/wrist":rgb_dir})
+
+
+def _official_manifest(path, train_episode, validation_episode):
+    manifest={
+        "version":1,"task":"tighten_screw_with_allen_key_from_table",
+        "splits":{
+            "train":[{"path":train_episode.name,"episode_id":train_episode.name,
+                      "seed":26}],
+            "validation":[{"path":validation_episode.name,
+                           "episode_id":validation_episode.name,"seed":34}],
+            "test":[]}}
+    path.write_text(json.dumps(manifest))
+    return path
+
+
+def test_real_e2_yaml_hydra_dataset_integration(tmp_path,monkeypatch):
+    hydra=pytest.importorskip("hydra")
+    torch=pytest.importorskip("torch")
+    from omegaconf import OmegaConf
+    from torch.utils.data import DataLoader
+
+    train=_official_episode(tmp_path,"seed26",26)
+    validation=_official_episode(tmp_path,"seed34",34)
+    manifest=_official_manifest(tmp_path/"split.json",train,validation)
+    monkeypatch.setenv("TB_DP_DATA",str(tmp_path))
+    monkeypatch.setenv("TB_DP_SPLIT_MANIFEST",str(manifest))
+    monkeypatch.setenv("TB_DP_EPISODE_ID","seed26")
+    root=__import__("pathlib").Path(__file__).resolve().parents[3]
+    config_dir=root/"packages/force-bench/config/dp"
+
+    cfg=OmegaConf.load(config_dir/"official_allen_key_single_episode_v2.yaml")
+    OmegaConf.resolve(cfg)
+    dataset=hydra.utils.instantiate(cfg.task.dataset)
+    assert dataset.timing.sampling_protocol==CAUSAL_PROTOCOL
+    assert dataset.episode_id_filter=="seed26"
+    assert [path.name for path in dataset.episode_paths]==["seed26"]
+    assert len(dataset)>0
+
+    sample=dataset[0]
+    assert tuple(sample["obs"]["wrist_rgb"].shape)==(2,3,240,320)
+    assert tuple(sample["obs"]["agent_pos"].shape)==(2,10)
+    assert tuple(sample["action"].shape)==(16,10)
+    torch.testing.assert_close(
+        sample["obs"]["wrist_rgb"][0],sample["obs"]["wrist_rgb"][1])
+    torch.testing.assert_close(
+        sample["obs"]["agent_pos"][0],sample["obs"]["agent_pos"][1])
+    torch.testing.assert_close(sample["action"][0],sample["action"][1])
+    batch=next(iter(DataLoader(dataset,batch_size=1,shuffle=False)))
+    assert tuple(batch["action"].shape)==(1,16,10)
+    normalizer=dataset.get_normalizer()
+    assert all(key in normalizer for key in ("action","agent_pos","wrist_rgb"))
+
+    val_dataset=dataset.get_validation_dataset()
+    assert val_dataset.episode_id_filter is None
+    assert val_dataset.timing.sampling_protocol==CAUSAL_PROTOCOL
+    assert [path.name for path in val_dataset.episode_paths]==["seed34"]
+
+    full_cfg=OmegaConf.load(config_dir/"official_allen_key_d3_v2.yaml")
+    OmegaConf.resolve(full_cfg)
+    full_dataset=hydra.utils.instantiate(full_cfg.task.dataset)
+    assert {path.name for path in full_dataset.episode_paths}=={"seed26"}
+
+    from force_bench.dp.official_dataset import ContactBenchOfficialDPDataset
+    legacy=ContactBenchOfficialDPDataset(
+        tmp_path,success_only=True,split="train")
+    assert legacy.timing.sampling_protocol==CAUSAL_PROTOCOL_LEGACY
+    with pytest.raises(ValueError,match="matched 0 episodes"):
+        hydra.utils.instantiate(cfg.task.dataset,episode_id="missing")
