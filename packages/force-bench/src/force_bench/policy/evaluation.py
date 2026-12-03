@@ -82,6 +82,7 @@ def _allen_runtime_report(runtime, timestamp):
     com_z=np.asarray([row.tool_com_z_m for row in rows],float)
     events=detect_allen_key_events(
         rows,in_hand=runtime.in_hand,contact_free_N=th.contact_free_N,
+        head_top_z_m=runtime.head_top_z_m,
         stop_speed_m_s=th.stop_speed_m_s,
         stop_duration_s=th.stop_duration_s,fps=runtime.rig.fps)
     checks={}
