@@ -19,7 +19,9 @@ from force_bench.data.task_language import task_instruction
 from force_bench.data.timebase import ActionChunkExecutor, PolicyTimeConfig, PolicyFrameScheduler
 from force_bench.robot.actions import (EndEffectorActionAdapter, EndEffectorActionConfig,
                                        JointPositionActionAdapter)
-from force_bench.robot.eef_action import pose_xyzw_to_matrix, relative_eef_history
+from force_bench.robot.eef_action import (
+    decode_absolute_eef, encode_relative_eef, pose_xyzw_to_matrix,
+    relative_eef_history)
 from force_bench.robot.eef_control import RelativeEEF10DActionAdapter
 
 
@@ -45,8 +47,12 @@ class PolicyEnvConfig:
     def __post_init__(self):
         if self.control_hz <= 0 or self.max_steps < 1:
             raise ValueError("control_hz and max_steps must be positive")
-        if self.action_type not in ("joint_position", "eef_delta", "eef_relative_10d"):
-            raise ValueError("action_type must be joint_position, eef_delta, or eef_relative_10d")
+        if self.action_type not in (
+                "joint_position","eef_delta","eef_relative_10d",
+                "eef_absolute_10d"):
+            raise ValueError(
+                "action_type must be joint_position, eef_delta, "
+                "eef_relative_10d, or eef_absolute_10d")
         if self.visual_mode not in ("none", "fixed", "wrist", "both"):
             raise ValueError("visual_mode must be none, fixed, wrist, or both")
         if self.rgb_fps <= 0 or self.observation_horizon < 1:
@@ -95,6 +101,8 @@ class ClosedLoopPolicyEnv:
         self.last_error = None
         self.rgb_cameras, self._history = {}, []
         self.chunk_executor = ActionChunkExecutor()
+        self._absolute_chunk = None
+        self._absolute_next = 0
         self._tactile_next = 0
         self._tactile_latest = None
 
@@ -133,7 +141,9 @@ class ClosedLoopPolicyEnv:
                 EndEffectorActionConfig(), workspace_low=np.asarray(self.scene.env_lo, float),
                 workspace_high=np.asarray(self.scene.env_hi, float))
             self.tcp_adapter = EndEffectorActionAdapter(self.rig, eef_config)
-        if self.config.action_type in ("eef_delta", "eef_relative_10d") and self.tcp_adapter is None:
+        if self.config.action_type in (
+                "eef_delta","eef_relative_10d","eef_absolute_10d"
+                ) and self.tcp_adapter is None:
             raise ValueError("EEF actions require a scene with FrankaIK")
         if self.config.action_type == "joint_position":
             self.action_adapter = JointPositionActionAdapter(self.rig)
@@ -147,6 +157,8 @@ class ClosedLoopPolicyEnv:
             reset_evaluator(self.scene, self.rig, self.t)
         self.rgb_cameras, self._history = {}, []
         self.chunk_executor = ActionChunkExecutor()  # never cross an episode boundary
+        self._absolute_chunk = None
+        self._absolute_next = 0
         names = (["fixed", "wrist"] if self.config.visual_mode == "both"
                  else ([] if self.config.visual_mode == "none" else [self.config.visual_mode]))
         if names:
@@ -391,16 +403,63 @@ class ClosedLoopPolicyEnv:
                 "expert_replay_supported": False}
 
     def replan(self, actions):
-        """Replace any unexecuted policy chunk; actions are consumed once."""
-        if self.config.time_config is not None and len(actions) > self.config.time_config.action_horizon:
-            raise ValueError("predicted chunk exceeds PolicyTimeConfig.action_horizon")
-        self.chunk_executor.replan(actions)
-        if self.config.action_type == "eef_relative_10d":
-            self.action_adapter.set_chunk_anchor(self.t)
+        """Replace an action chunk without changing its declared semantics."""
+        actions=np.asarray(actions)
+        if (self.config.time_config is not None
+                and len(actions)>self.config.time_config.action_horizon):
+            raise ValueError(
+                "predicted chunk exceeds PolicyTimeConfig.action_horizon")
+        self._absolute_chunk=None
+        self._absolute_next=0
+        if self.config.action_type=="eef_absolute_10d":
+            anchor=self.action_adapter.set_chunk_anchor(self.t)
+            raw=actions.copy()
+            relative=[]
+            targets=[]
+            for action in raw:
+                target,width=decode_absolute_eef(action)
+                targets.append(target)
+                relative.append(encode_relative_eef(
+                    anchor.world_from_tcp,target,width))
+            self._absolute_chunk={
+                "raw":raw,
+                "targets":np.asarray(targets,dtype=np.float64)}
+            self.chunk_executor.replan(np.asarray(relative,dtype=np.float32))
+        else:
+            self.chunk_executor.replan(actions)
+            if self.config.action_type=="eef_relative_10d":
+                self.action_adapter.set_chunk_anchor(self.t)
 
     def step_next(self):
         """Execute exactly the next action from the current prediction chunk."""
-        return self.step(self.chunk_executor.pop())
+        absolute_index=self._absolute_next
+        result=self.step(self.chunk_executor.pop())
+        if self._absolute_chunk is not None:
+            observation,reward,terminated,truncated,info=result
+            raw=self._absolute_chunk["raw"][absolute_index]
+            target=self._absolute_chunk["targets"][absolute_index]
+            diagnostics=info.setdefault("action_diagnostics",{})
+            decoded=diagnostics.get("decoded_target_tcp_world")
+            decode_error=None
+            if decoded is not None:
+                decoded=np.asarray(decoded,float)
+                decode_error={
+                    "position_m":float(np.linalg.norm(
+                        decoded[:3,3]-target[:3,3])),
+                    "rotation_rad":float(np.linalg.norm(
+                        __import__(
+                            "force_bench.robot.eef_action",
+                            fromlist=["_matrix_to_rotvec"]
+                        )._matrix_to_rotvec(
+                            decoded[:3,:3].T@target[:3,:3])))}
+            diagnostics.update({
+                "action_representation":
+                    "world_absolute_eef_xyz_rot6d_absolute_gripper_width_m",
+                "raw_predicted_action_10d":raw.copy(),
+                "predicted_target_tcp_world":target.copy(),
+                "absolute_target_decode_error":decode_error})
+            self._absolute_next+=1
+        return result
 
     def run_post_policy_probe(self):
         """Run the original two-way screw probe after policy execution only.
