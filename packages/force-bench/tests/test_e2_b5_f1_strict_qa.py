@@ -18,6 +18,7 @@ def _row(index, *, inserted=False, table=0.0, pads=(1.0, 1.0),
     return SimpleNamespace(
         timestamp=(index + 1) / 60.0,
         inserted=inserted,
+        screw_head_rise_m=0.0,
         key_table_force_N=table,
         pad_forces_N=pads,
         finger_dof_m=fingers,
@@ -30,7 +31,7 @@ def _row(index, *, inserted=False, table=0.0, pads=(1.0, 1.0),
 def _events(rows, *, in_hand=True):
     return detect_allen_key_events(
         rows, in_hand=in_hand, contact_free_N=0.01,
-        stop_speed_m_s=0.005, stop_duration_s=0.4, fps=60)
+        head_top_z_m=0.0, stop_speed_m_s=0.005, stop_duration_s=0.4, fps=60)
 
 
 def test_return_to_table_does_not_pollute_initial_holding_window():
