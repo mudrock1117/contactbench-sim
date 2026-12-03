@@ -175,3 +175,49 @@ def test_incomplete_extraction_is_distinct_from_unmeasured_insertion():
     still_inserted=_events([
         _row(i,inserted=True,key_screw=1.0) for i in range(8)])
     assert still_inserted["events"]["final_extraction_candidate"]["status"]=="incomplete"
+
+
+def test_contact_dropout_shorter_than_debounce_is_not_extraction():
+    rows=[_row(i,inserted=True,key_screw=1.0) for i in range(6)]
+    rows += [_row(i,inserted=False,key_screw=0.0) for i in range(6,8)]
+    result=_events(rows)
+    assert result["events"]["final_extraction_candidate"]["status"]=="incomplete"
+
+
+def test_stable_placement_requires_full_original_stop_window():
+    rows=[_row(i) for i in range(6)]
+    rows += [_row(i,fingers=(0.04,0.04),pads=(0.0,0.0))
+             for i in range(6,6+23)]
+    result=_events(rows)
+    assert result["events"]["placed_and_still_start"]["status"]=="not_measured"
+
+
+def test_missing_bilateral_grasp_remains_unknown():
+    rows=[_row(i,pads=(0.0,0.0)) for i in range(30)]
+    result=_events(rows)
+    assert result["events"]["stable_bilateral_grasp"]["status"]=="not_measured"
+    assert result["windows"]["held"] is None
+
+
+def test_all_required_measured_passes_are_strict_success():
+    strict,measured,failed,unsupported=classify_required_evidence(
+        ["task","finite"],{"task":{"pass":True}},
+        {"finite":{"pass":True}},[])
+    assert strict is True
+    assert measured==["task","finite"]
+    assert failed==[]
+    assert unsupported==[]
+
+
+def test_probe_frames_are_counted_separately_from_frozen_policy_frames():
+    runtime=AllenKeyPolicyRuntime.__new__(AllenKeyPolicyRuntime)
+    runtime.history=[_row(i) for i in range(12)]
+    runtime.events=[]
+    runtime.policy_end_history_index=None
+    runtime.policy_end_timestamp=None
+    runtime.policy_end_state=None
+    runtime.probe_start_history_index=None
+    runtime.freeze_policy_end()
+    runtime.history.extend(_row(i) for i in range(12,18))
+    assert len(runtime.main_history())==12
+    assert len(runtime.history)-len(runtime.main_history())==6
