@@ -489,8 +489,13 @@ class ClosedLoopPolicyEnv:
             self._physics_frame()
         return tuple(runtime._probe_windows)
 
-    def evaluate(self, *, run_post_policy_probe=False, run_geometry_qa=False):
-        """Run independent QA; expensive/probing checks require explicit opt-in."""
+    def evaluate(self, *, run_post_policy_probe=False, run_geometry_qa=False,
+                 evaluation_context="final"):
+        """Run independent QA with explicit partial/final verdict semantics."""
+    
+        evaluation_context=str(evaluation_context)
+        if evaluation_context not in ("partial","final"):
+            raise ValueError("evaluation_context must be partial or final")
         run_post_policy_probe = (
             bool(run_post_policy_probe) or self.config.enable_strict_qa)
         run_geometry_qa = (
@@ -503,7 +508,7 @@ class ClosedLoopPolicyEnv:
             if self.task_physics is None:
                 raise RuntimeError("task physics is disabled")
             self.task_physics.geometry_checks()
-        report = self._run_evaluator()
+        report = self._run_evaluator(evaluation_context)
         path = getattr(self, "episode_path", None)
         if path is not None:
             atomic_json(Path(path) / "policy_evaluation.json", report)
@@ -512,9 +517,11 @@ class ClosedLoopPolicyEnv:
                     Path(path) / "allen_key_policy_evidence.json")
         return report
 
-    def _run_evaluator(self):
+    def _run_evaluator(self, evaluation_context="partial"):
         from .evaluation import validate_evaluation_report
 
+        if self.task_physics is not None:
+            self.task_physics.evaluation_context=str(evaluation_context)
         report = dict(self.evaluator(self.scene, self.rig, self.t))
         for key in ("success", "strict_success", "physical_success"):
             if key in report and not isinstance(report[key], (bool, type(None))):
