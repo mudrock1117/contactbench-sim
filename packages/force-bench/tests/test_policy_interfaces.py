@@ -166,7 +166,10 @@ def _action_rig(fail=False):
         model=SimpleNamespace(body_label=["fr3/fr3_link7"],
                               joint_limit_lower=Array(np.full(9, -2.0)),
                               joint_limit_upper=Array(np.full(9, 2.0))),
-        ik=FakeIK(fail), s0=SimpleNamespace(body_q=Array(body)),
+        ik=FakeIK(fail),
+        s0=SimpleNamespace(
+            body_q=Array(body),
+            joint_q=Array(np.r_[np.zeros(7), 0.02, 0.02])),
         control=SimpleNamespace(joint_target_q=Array(np.zeros(9))))
 
 
@@ -180,6 +183,48 @@ def test_eef_adapter_clips_actions_and_converts_absolute_gripper_width():
     np.testing.assert_allclose(result.target_tcp[:3, 3], [0.01, 0, 0])
     np.testing.assert_allclose(result.joint_target[:7], 0.02)
     np.testing.assert_allclose(result.joint_target[7:9], 0.03)
+    diagnostics = result.diagnostics
+    assert diagnostics["requested_gripper_width_m"] == pytest.approx(0.06)
+    assert diagnostics["commanded_gripper_width_m"] == pytest.approx(0.06)
+    assert diagnostics["measured_gripper_width_valid"] is True
+    assert diagnostics["measured_gripper_width_status"] == "measured"
+    assert diagnostics["measured_gripper_width_m"] == pytest.approx(0.04)
+    assert diagnostics["gripper_tracking_error_m"] == pytest.approx(-0.02)
+
+
+def test_eef_diagnostics_missing_joint_measurement_is_nonfatal(capsys):
+    import json
+    from force_bench.policy.replay_allen_key import _print_step
+
+    rig = _action_rig()
+    del rig.s0.joint_q
+    result = EndEffectorActionAdapter(rig).apply(
+        [0, 0, 0, 0, 0, 0, 0.05], control_dt=1 / 12)
+    assert result.success
+    assert result.diagnostics["commanded_gripper_width_m"] == pytest.approx(0.05)
+    assert result.diagnostics["measured_gripper_width_m"] is None
+    assert result.diagnostics["measured_gripper_width_valid"] is False
+    assert result.diagnostics["measured_gripper_width_status"] == "missing_joint_q"
+    assert result.diagnostics["gripper_tracking_error_m"] is None
+    _print_step(0, {"action_success": True, "action_clipped": False,
+                    "command_timestamp": 0.0, "effective_until": 1 / 12,
+                    "action_diagnostics": result.diagnostics})
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["diagnostics"]["measured_gripper_width_m"] is None
+
+
+@pytest.mark.parametrize("joint_q", [
+    np.zeros(8),
+    np.r_[np.zeros(7), np.nan, 0.02],
+])
+def test_eef_invalid_measured_joint_state_fails_before_command_write(joint_q):
+    rig = _action_rig()
+    rig.s0.joint_q = Array(joint_q)
+    before = rig.control.joint_target_q.numpy()
+    with pytest.raises(ValueError, match="measured"):
+        EndEffectorActionAdapter(rig).apply(
+            [0, 0, 0, 0, 0, 0, 0.05], control_dt=1 / 12)
+    np.testing.assert_array_equal(rig.control.joint_target_q.numpy(), before)
 
 
 def test_eef_ik_failure_does_not_mutate_robot_command():
