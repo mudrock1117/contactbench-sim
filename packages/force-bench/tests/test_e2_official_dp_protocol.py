@@ -157,3 +157,22 @@ def test_legacy_dataset_keeps_pre_e2_first_window(tmp_path):
     sample=dataset[0]
     np.testing.assert_allclose(sample["timestamp"],[0.0,1/12])
     assert sample["action_start_timestamps"][0]==pytest.approx(1/12)
+
+
+def test_exact_global_step_plan_uses_complete_epochs():
+    from force_bench.dp.official_train import _epochs_for_exact_target
+    assert _epochs_for_exact_target(
+        target_global_step=1000,batches_per_epoch=200)==5
+    with pytest.raises(ValueError,match="not divisible"):
+        _epochs_for_exact_target(
+            target_global_step=1000,batches_per_epoch=201)
+
+
+def test_single_episode_config_does_not_confuse_per_epoch_and_global_steps():
+    from pathlib import Path
+    import yaml
+    root=Path(__file__).resolve().parents[3]
+    cfg=yaml.safe_load((root/"packages/force-bench/config/dp/"
+                        "official_allen_key_single_episode_v2.yaml").read_text())
+    assert cfg["training"]["num_epochs"]==1
+    assert cfg["training"]["max_train_steps"] is None
