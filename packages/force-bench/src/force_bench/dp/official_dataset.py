@@ -146,7 +146,9 @@ class ContactBenchOfficialDPDataset(BaseImageDataset):
 
     def __init__(self, data_path, policy_hz=12, observation_horizon=2,
                  horizon=16, camera="wrist", success_only=True, seed=0,
-                 val_ratio=0.0, split_manifest=None, split="train"):
+                 val_ratio=0.0, split_manifest=None, split="train",
+                 episode_id=None,
+                 sampling_protocol=CAUSAL_PROTOCOL_LEGACY):
         super().__init__()
         split = "validation" if split == "val" else str(split)
         if split not in _SPLITS:
