@@ -8,13 +8,11 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from hydra.utils import instantiate
-
 from force_bench.data.timebase import causal_indices
 from force_bench.robot.eef_action import encode_relative_eef, relative_eef_history
 from .diagnostics import action_error, predict_with_seed, tensor_summary
 from .official import validate_checkpoint_contract, workspace_from_yaml
-from .official_dataset import _pose_matrix
+from .official_dataset import _pose_matrix, instantiate_evaluation_dataset
 
 
 def _select_episode(dataset, selector):
@@ -83,7 +81,8 @@ def main(argv=None):
     checkpoint_state=validate_checkpoint_contract(
         workspace.cfg,payload,workspace=workspace)
     policy=(getattr(workspace,"ema_model",None) or workspace.model).to(args.device).eval()
-    dataset=instantiate(workspace.cfg.task.dataset,split=args.split)
+    dataset=instantiate_evaluation_dataset(
+        workspace.cfg.task.dataset,args.split)
     _,item=_select_episode(dataset,args.episode)
     ticks=item["policy_ticks"]
     first=int(np.searchsorted(ticks,args.start_time,side="left"))
@@ -139,6 +138,11 @@ def main(argv=None):
             "episode_path":str(item["episode"].path),
             "split":args.split,"window_count":len(windows),
             "checkpoint_state":checkpoint_state,
+            "training_episode_id":workspace.cfg.get(
+                "contactbench_contract",{}).get("train_episode_id"),
+            "evaluation_episode_id":str(
+                item["episode"].metadata["episode_id"]),
+            "evaluation_dataset_identity":dataset.dataset_identity,
             "sampling_protocol":dataset.timing.sampling_protocol,
             "aggregate":{"translation_mm":aggregate("translation_mm"),
                          "rotation_deg":aggregate("rotation_deg"),
