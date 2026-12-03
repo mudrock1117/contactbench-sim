@@ -97,6 +97,9 @@ def physical_snapshot(env):
         "radial_error_m": float(row.radial_error_m),
         "insertion_depth_m": float(row.insertion_depth_m),
         "key_screw_force_N": float(row.key_screw_force_N),
+        "robot_screw_force_N": float(row.robot_screw_force_N),
+        "robot_screw_contact_parts": None,
+        "robot_screw_contact_parts_status": "unavailable",
         "inserted": bool(row.inserted),
         "inserted_conditions": {
             "contact": bool(row.key_screw_force_N > th.contact_free_N),
@@ -143,6 +146,11 @@ class ClosedLoopDiagnosticWriter:
     def action(self, payload):
         with self.actions.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(_json_value(payload), allow_nan=False) + "\n")
+
+    def summary(self, payload):
+        (self.root/"summary.json").write_text(
+            json.dumps(_json_value(payload),indent=2,allow_nan=False)+"\n",
+            encoding="utf-8")
 
 
 def timed_prediction(client, agent, images, **kwargs):
