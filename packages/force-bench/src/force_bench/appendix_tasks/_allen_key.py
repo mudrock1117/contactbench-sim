@@ -1114,6 +1114,71 @@ def run(mode: str):
         about +z; clockwise (+q here) is -z."""
         return -sign * float(drive.history[-1]["tau"]) if drive.history else 0.0
 
+    # Explicit policy-only physics interface.  Scene capture returns this
+    # object with the finalized model, mechanism wrapper, probes and geometry;
+    # it never exposes or calls the expert control callback/state machine.
+    from force_bench.policy.allen_key_runtime import (
+        AllenKeyGeometryContext, AllenKeyPolicyRuntime,
+        AllenKeyPolicyThresholds)
+    key_loc_policy = rig.meshes["allen_key"][0].copy()
+    key_loc_policy.apply_translation(-c_K)
+    tip_loc_policy = h["tip"].copy()
+    tip_loc_policy.apply_translation(-c_K)
+    screw_loc_policy = h["head_w"].copy()
+    screw_loc_policy.apply_translation(-h["scr_c"])
+    recess_vertices_policy = screw_loc_policy.vertices
+    recess_vertices_policy = recess_vertices_policy[
+        (np.abs(recess_vertices_policy[:, 0]) < 0.0045)
+        & (np.abs(recess_vertices_policy[:, 1]) < 0.0045)
+        & (recess_vertices_policy[:, 2]
+           > (RECESS_FLOOR_Z - HEAD_CROP_Z) - 0.0042 - 0.001)]
+    policy_geometry = AllenKeyGeometryContext(
+        key_local_mesh=key_loc_policy,
+        tip_local_mesh=tip_loc_policy,
+        screw_local_mesh=screw_loc_policy,
+        screw_recess_points=np.asarray(recess_vertices_policy, float),
+        block_meshes={stem: rig.meshes[stem]
+                      for stem in ("block_top", "block_bottom")},
+        key_box_center=np.asarray(h["box_c"], float),
+        key_box_half=np.asarray(h["box_h"], float),
+        table_z_m=float(Z0),
+        envelope_low=np.array([-0.25, -0.25, Z0 - 0.01]),
+        envelope_high=np.array([0.35, 0.45, Z0 + 0.40]))
+    rig.policy_physics = AllenKeyPolicyRuntime(
+        rig=rig, thread=thread, drive_contacts=drive, mode=mode,
+        q_screw_index=q_scr, q_carriage_index=q_car,
+        key_body_index=ki, link7_body_index=i7,
+        T_body_key=T_bK, T_link7_tcp=T_off,
+        key_end_local=np.array([KEY_END_X, 0.0, KEY_LEG_Z]),
+        key_vertices_local=np.asarray(h["key_raw"].vertices[::5], float),
+        key_center_mass_local=np.asarray(h["key_raw"].center_mass, float),
+        screw_xy=SCREW_XY, head_top_z_m=Z0 + HEAD_TOP_Z,
+        block_yaw_rad=BLOCK_YAW, key_weight_N=weight, in_hand=in_hand,
+        finger_ke_base=finger_ke_base,
+        finger_ke_scale=seat_finger_ke_scale,
+        notify_flag=seat_notify_flag,
+        thresholds=AllenKeyPolicyThresholds(
+            turn_min_deg=TIGHT_TURN_MIN_DEG,
+            seat_angle_tolerance_deg=SEAT_TOL_DEG,
+            head_rise_tolerance_m=0.2 * MM,
+            drive_torque_min_Nm=0.8 * TAU_TIGHT,
+            drive_contact_min_Nm=0.003,
+            contact_free_N=CONTACT_FREE_N,
+            insertion_depth_m=2.0 * MM,
+            radial_error_m=1.0 * MM,
+            flats_error_deg=15.0,
+            preload_fraction=PRELOAD_FRAC,
+            preload_min_Nm=PRELOAD_MIN,
+            preload_max_Nm=PRELOAD_MAX,
+            preload_release_deg=LOOSE_FREE_DEG,
+            probe_torque_Nm=PROBE_TAU,
+            probe_window_s=T["probe"],
+            probe_max_rotation_deg=1.0,
+            retreat_min_m=0.050,
+            stop_speed_m_s=0.005,
+            stop_duration_s=T_STILL_SETTLE),
+        geometry=policy_geometry)
+
     # ── expert state ────────────────────────────────────────────────────
     sign = 1.0 if mode == "tighten" else -1.0        # screw q direction
     dpsi = -sign                                      # hand orbit direction

@@ -1,0 +1,459 @@
+"""Explicit Allen-key policy physics and evidence, independent of expert phases."""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+
+import numpy as np
+
+from force_bench.geometry import world_T
+
+
+MM = 1.0e-3
+
+
+@dataclass(frozen=True)
+class AllenKeyPolicyThresholds:
+    turn_min_deg: float
+    seat_angle_tolerance_deg: float
+    head_rise_tolerance_m: float
+    drive_torque_min_Nm: float
+    drive_contact_min_Nm: float
+    contact_free_N: float
+    insertion_depth_m: float
+    radial_error_m: float
+    flats_error_deg: float
+    preload_fraction: float
+    preload_min_Nm: float
+    preload_max_Nm: float
+    preload_release_deg: float
+    probe_torque_Nm: float
+    probe_window_s: float
+    probe_max_rotation_deg: float
+    retreat_min_m: float
+    stop_speed_m_s: float
+    stop_duration_s: float
+    velocity_max_m_s: float = 2.5
+
+
+@dataclass
+class AllenKeyPhysicalSnapshot:
+    timestamp: float
+    screw_angle_rad: float
+    screw_head_rise_m: float
+    screw_angular_velocity_rad_s: float
+    tcp_world: np.ndarray
+    tool_world: np.ndarray
+    tool_linear_speed_m_s: float
+    pad_forces_N: tuple[float, float]
+    drive_torque_Nm: float
+    key_screw_force_N: float
+    key_table_force_N: float
+    key_table_vertical_N: float
+    key_block_force_N: float
+    robot_key_force_N: float
+    robot_screw_force_N: float
+    thread_preload_Nm: float
+    thread_axial_force_N: float
+    finger_stiffness: tuple[float, float]
+    inserted: bool
+    seated: bool
+    loading: bool
+    insertion_depth_m: float
+    radial_error_m: float
+    flats_error_deg: float
+    key_end_world: np.ndarray
+    key_lowest_z_m: float
+    tool_com_z_m: float
+    key_flat_cos: float
+    finger_dof_m: tuple[float, float]
+    robot_max_link_speed_m_s: float
+
+
+@dataclass
+class AllenKeyGeometryContext:
+    key_local_mesh: object
+    tip_local_mesh: object
+    screw_local_mesh: object
+    screw_recess_points: np.ndarray
+    block_meshes: dict
+    key_box_center: np.ndarray
+    key_box_half: np.ndarray
+    table_z_m: float
+    envelope_low: np.ndarray
+    envelope_high: np.ndarray
+
+
+class AllenKeyPolicyRuntime:
+    """Own policy-only physical mechanisms and 60 Hz QA evidence.
+
+    The object receives explicit model indices, transforms, probes and geometry.
+    It never sees or invokes the expert control callback or expert state dict.
+    """
+
+    def __init__(
+        self, *, rig, thread, drive_contacts, mode, q_screw_index,
+        q_carriage_index, key_body_index, link7_body_index, T_body_key,
+        T_link7_tcp, key_end_local, key_vertices_local, key_center_mass_local,
+        screw_xy, head_top_z_m, block_yaw_rad, key_weight_N, in_hand,
+        finger_ke_base, finger_ke_scale, notify_flag, thresholds,
+        geometry: AllenKeyGeometryContext,
+    ):
+        self.rig = rig
+        self.thread = thread
+        self.drive_contacts = drive_contacts
+        self.mode = str(mode)
+        self.q_screw_index = int(q_screw_index)
+        self.q_carriage_index = int(q_carriage_index)
+        self.key_body_index = int(key_body_index)
+        self.link7_body_index = int(link7_body_index)
+        self.T_body_key = np.asarray(T_body_key, float)
+        self.T_link7_tcp = np.asarray(T_link7_tcp, float)
+        self.key_end_local = np.asarray(key_end_local, float)
+        self.key_vertices_local = np.asarray(key_vertices_local, float)
+        self.key_center_mass_local = np.asarray(key_center_mass_local, float)
+        self.screw_xy = np.asarray(screw_xy, float)
+        self.head_top_z_m = float(head_top_z_m)
+        self.block_yaw_rad = float(block_yaw_rad)
+        self.key_weight_N = float(key_weight_N)
+        self.in_hand = bool(in_hand)
+        self.finger_ke_base = np.asarray(finger_ke_base, float).copy()
+        self.finger_ke_scale_target = float(finger_ke_scale)
+        self.notify_flag = notify_flag
+        self.thresholds = thresholds
+        self.geometry = geometry
+        self.enabled = False
+        self.reset()
+
+    def reset(self):
+        self.history = []
+        self.body_q_history = []
+        self.body_qd_history = []
+        self.events = []
+        self.latest = None
+        self._last_tool_position = None
+        self._last_timestamp = None
+        self._stiffness_scale = 1.0
+        self._stiffness_dirty = False
+        self._preload_peak_torque = 0.0
+        self._preload_anchor_angle = None
+        self._initial_screw_angle = None
+        self._initial_tool_xy = None
+        self._initial_tool_com_z = None
+        self._had_bilateral_grasp = False
+        self._release_timestamp = None
+        self._release_tcp = None
+        self._still_since = None
+        self._probe_windows = []
+        self._probe_active = None
+        self._probe_start_angle = None
+        self._probe_max_move_deg = 0.0
+        self._probe_complete = False
+        self._geometry_report = None
+
+    def enable(self):
+        self.enabled = True
+        if self.finger_ke_scale_target > 1.0:
+            if self.notify_flag is None:
+                raise RuntimeError("finger stiffness scale requires a validated Newton notify flag")
+            notify = getattr(self.rig.solver, "notify_model_changed", None)
+            if not callable(notify):
+                raise RuntimeError("active solver cannot notify joint DOF property changes")
+            notify(self.notify_flag)
+        self.events.append({"event": "runtime_enabled", "scale": self.finger_ke_scale_target})
+
+    def _probe_value(self, name):
+        probe = self.rig.probes[name]
+        row = probe.history[-1] if probe.history else {}
+        return float(row.get("force", 0.0)), np.asarray(row.get("vec", np.zeros(3)), float)
+
+    @staticmethod
+    def _wrap90(value):
+        return float((float(value) + 45.0) % 90.0 - 45.0)
+
+    def _set_stiffness_scale(self, value, reason, timestamp):
+        value = float(value)
+        if value == self._stiffness_scale:
+            return
+        gains = self.rig.model.joint_target_ke.numpy()
+        gains[7:9] = self.finger_ke_base * value
+        self._stiffness_dirty = True
+        self.rig.model.joint_target_ke.assign(gains)
+        self.rig.solver.notify_model_changed(self.notify_flag)
+        old = self._stiffness_scale
+        self._stiffness_scale = value
+        if value == 1.0:
+            self._stiffness_dirty = False
+        self.events.append({
+            "event": "finger_stiffness", "timestamp": float(timestamp),
+            "from_scale": old, "to_scale": value, "reason": reason})
+
+    def restore(self):
+        if self._stiffness_dirty or self._stiffness_scale != 1.0:
+            gains = self.rig.model.joint_target_ke.numpy()
+            gains[7:9] = self.finger_ke_base
+            self._stiffness_dirty = True
+            self.rig.model.joint_target_ke.assign(gains)
+            self.rig.solver.notify_model_changed(self.notify_flag)
+            self._stiffness_scale = 1.0
+            self._stiffness_dirty = False
+            self.events.append({"event": "finger_stiffness_restore"})
+        self.thread.probe = 0.0
+
+    def _update_stiffness(self, snapshot):
+        if self.finger_ke_scale_target == 1.0:
+            return
+        active = bool(
+            self.mode == "tighten" and snapshot.seated and snapshot.inserted
+            and snapshot.loading)
+        target = self.finger_ke_scale_target if active else 1.0
+        frames = max(1, int(round(0.2 * float(self.rig.fps))))
+        max_step = (self.finger_ke_scale_target - 1.0) / frames
+        new = self._stiffness_scale + float(np.clip(
+            target - self._stiffness_scale, -max_step, max_step))
+        reason = (
+            "seated+inserted+measured_drive_torque"
+            if active else "physical_seating_or_loading_evidence_absent")
+        self._set_stiffness_scale(new, reason, snapshot.timestamp)
+
+    def _update_preload(self, snapshot):
+        if self.mode != "tighten":
+            return
+        th = self.thresholds
+        if snapshot.seated and snapshot.inserted and snapshot.loading:
+            self._preload_peak_torque = max(
+                self._preload_peak_torque, abs(snapshot.drive_torque_Nm))
+            requested = float(np.clip(
+                th.preload_fraction * self._preload_peak_torque,
+                th.preload_min_Nm, th.preload_max_Nm))
+            if requested > float(self.thread.preload) + 1.0e-12:
+                before = float(self.thread.preload)
+                self.thread.set_preload(requested, snapshot.screw_angle_rad)
+                self._preload_anchor_angle = snapshot.screw_angle_rad
+                self.events.append({
+                    "event": "preload_update", "timestamp": snapshot.timestamp,
+                    "before_Nm": before, "after_Nm": requested,
+                    "drive_torque_Nm": snapshot.drive_torque_Nm,
+                    "screw_angle_rad": snapshot.screw_angle_rad,
+                    "seated": snapshot.seated,
+                    "reason": "measured seated tool-drive load"})
+        if (self._preload_anchor_angle is not None and self.thread.preload > 0.0
+                and snapshot.screw_angle_rad <= self._preload_anchor_angle
+                - np.radians(th.preload_release_deg)):
+            before = float(self.thread.preload)
+            self.thread.set_preload(0.0, snapshot.screw_angle_rad)
+            self.events.append({
+                "event": "preload_release", "timestamp": snapshot.timestamp,
+                "before_Nm": before, "after_Nm": 0.0,
+                "drive_torque_Nm": snapshot.drive_torque_Nm,
+                "screw_angle_rad": snapshot.screw_angle_rad,
+                "seated": snapshot.seated,
+                "reason": "measured reverse rotation exceeded release angle"})
+            self._preload_anchor_angle = None
+            self._preload_peak_torque = 0.0
+
+    def after_physics_frame(self, timestamp):
+        if not self.enabled:
+            return None
+        state = self.rig.s0
+        for probe in self.rig.probes.values():
+            probe.sample(self.rig.contacts, state, timestamp)
+        self.thread.refresh()
+        drive = self.drive_contacts.sample(
+            self.rig.contacts, state, self.screw_xy, timestamp)
+        padL, _ = self._probe_value("padL")
+        padR, _ = self._probe_value("padR")
+        key_table, key_table_vec = self._probe_value("key_table")
+        key_block, _ = self._probe_value("key_block")
+        key_screw, _ = self._probe_value("key_screw")
+        robot_key, _ = self._probe_value("robot_key")
+        robot_screw, _ = self._probe_value("robot_screw")
+
+        body_q = state.body_q.numpy()
+        body_qd = state.body_qd.numpy()
+        joint_q = state.joint_q.numpy()
+        joint_qd = state.joint_qd.numpy()
+        tool = world_T(body_q[self.key_body_index]) @ self.T_body_key
+        tcp = world_T(body_q[self.link7_body_index]) @ self.T_link7_tcp
+        end = tool[:3, :3] @ self.key_end_local + tool[:3, 3]
+        vertices = (tool[:3, :3] @ self.key_vertices_local.T).T + tool[:3, 3]
+        lowest = float(vertices[:, 2].min())
+        q = float(joint_q[self.q_screw_index])
+        z = float(joint_q[self.q_carriage_index])
+        end_depth = float(self.head_top_z_m + z - end[2])
+        radial = float(np.linalg.norm(end[:2] - self.screw_xy))
+        key_y = tool[:3, :3] @ np.array([0.0, 1.0, 0.0])
+        psi_key_deg = float(np.degrees(np.arctan2(key_y[1], key_y[0])))
+        flats_deg = float(np.degrees(self.block_yaw_rad) - np.degrees(q))
+        flats_error = abs(self._wrap90(psi_key_deg - flats_deg))
+        th = self.thresholds
+        seated = bool(abs(z) < th.head_rise_tolerance_m
+                      and np.degrees(q) >= -th.seat_angle_tolerance_deg)
+        inserted = bool(
+            key_screw > th.contact_free_N
+            and end_depth > th.insertion_depth_m
+            and radial < th.radial_error_m
+            and flats_error < th.flats_error_deg)
+        torque = abs(float(drive["tau"]))
+        loading = bool(torque >= th.drive_contact_min_Nm)
+        tool_speed = 0.0
+        if self._last_timestamp is not None and timestamp > self._last_timestamp:
+            tool_speed = float(np.linalg.norm(
+                tool[:3, 3] - self._last_tool_position)
+                / (timestamp - self._last_timestamp))
+        arm_labels = [str(v) for v in self.rig.model.body_label]
+        arm = [i for i, label in enumerate(arm_labels)
+               if label.startswith("fr3/")]
+        max_arm_speed = float(np.linalg.norm(body_qd[arm, :3], axis=1).max())
+        snapshot = AllenKeyPhysicalSnapshot(
+            timestamp=float(timestamp), screw_angle_rad=q,
+            screw_head_rise_m=z,
+            screw_angular_velocity_rad_s=float(joint_qd[self.thread.dq]),
+            tcp_world=tcp.copy(), tool_world=tool.copy(),
+            tool_linear_speed_m_s=tool_speed,
+            pad_forces_N=(padL, padR), drive_torque_Nm=float(drive["tau"]),
+            key_screw_force_N=key_screw, key_table_force_N=key_table,
+            key_table_vertical_N=float(key_table_vec[2]),
+            key_block_force_N=key_block, robot_key_force_N=robot_key,
+            robot_screw_force_N=robot_screw,
+            thread_preload_Nm=float(self.thread.preload),
+            thread_axial_force_N=float(self.thread.F_ax),
+            finger_stiffness=tuple(
+                np.asarray(self.rig.model.joint_target_ke.numpy()[7:9], float)),
+            inserted=inserted, seated=seated, loading=loading,
+            insertion_depth_m=end_depth, radial_error_m=radial,
+            flats_error_deg=flats_error, key_end_world=end.copy(),
+            key_lowest_z_m=lowest,
+            tool_com_z_m=float(
+                (tool[:3, :3] @ self.key_center_mass_local
+                 + tool[:3, 3])[2]),
+            key_flat_cos=float(key_y[2]),
+            finger_dof_m=tuple(np.asarray(joint_q[7:9], float)),
+            robot_max_link_speed_m_s=max_arm_speed)
+        if self._initial_screw_angle is None:
+            self._initial_screw_angle = q
+            self._initial_tool_xy = tool[:2, 3].copy()
+            self._initial_tool_com_z = float(
+                (tool[:3, :3] @ self.key_center_mass_local + tool[:3, 3])[2])
+        self._had_bilateral_grasp |= padL > 0.5 and padR > 0.5
+        fingers = joint_q[7:9]
+        released = bool(self._had_bilateral_grasp
+                        and np.min(fingers) >= 0.039)
+        if released and self._release_timestamp is None:
+            self._release_timestamp = float(timestamp)
+            self._release_tcp = tcp[:3, 3].copy()
+        self._still_since = (
+            float(timestamp) if max_arm_speed < th.stop_speed_m_s
+            and self._still_since is None else
+            self._still_since if max_arm_speed < th.stop_speed_m_s else None)
+        if self._probe_active is not None:
+            move = abs(np.degrees(q - self._probe_start_angle))
+            self._probe_max_move_deg = max(self._probe_max_move_deg, move)
+        self.latest = snapshot
+        self.history.append(snapshot)
+        self.body_q_history.append(body_q.copy())
+        self.body_qd_history.append(body_qd.copy())
+        self._last_tool_position = tool[:3, 3].copy()
+        self._last_timestamp = float(timestamp)
+        self._update_stiffness(snapshot)
+        self._update_preload(snapshot)
+        return snapshot
+
+    def can_probe(self):
+        if self.latest is None or self._release_tcp is None:
+            return False
+        th = self.thresholds
+        retreat = np.linalg.norm(
+            self.latest.tcp_world[:3, 3] - self._release_tcp)
+        still = (0.0 if self._still_since is None
+                 else self.latest.timestamp - self._still_since)
+        return bool(
+            self.latest.key_screw_force_N < th.contact_free_N
+            and self.latest.robot_key_force_N < th.contact_free_N
+            and self.latest.robot_screw_force_N < th.contact_free_N
+            and retreat >= th.retreat_min_m and still >= th.stop_duration_s)
+
+    def start_probe_window(self, name, torque):
+        if not self.can_probe():
+            raise RuntimeError("post-policy torque probe preconditions are not met")
+        self._probe_active = str(name)
+        self._probe_start_angle = self.latest.screw_angle_rad
+        self._probe_max_move_deg = 0.0
+        self.thread.probe = float(torque)
+
+    def finish_probe_window(self):
+        if self._probe_active is None:
+            raise RuntimeError("no active torque probe window")
+        self._probe_windows.append({
+            "name": self._probe_active,
+            "max_rotation_deg": float(self._probe_max_move_deg),
+            "torque_Nm": float(self.thread.probe)})
+        self.thread.probe = 0.0
+        self._probe_active = None
+        if len(self._probe_windows) == 2:
+            self._probe_complete = True
+
+    def geometry_checks(self):
+        """Run the original four integrity checks from recorded 60 Hz states."""
+        if not self.history:
+            raise RuntimeError("no policy physics history")
+        from force_bench.qa import RolloutQA
+        from force_bench.appendix_tasks import _allen_key as AK
+        qa = RolloutQA.__new__(RolloutQA)
+        qa.t = np.asarray([row.timestamp for row in self.history], float)
+        qa.body_q = np.asarray(self.body_q_history)
+        qa.body_qd = np.asarray(self.body_qd_history)
+        qa.labels = list(self.rig.model.body_label)
+        qa.report = {"checks": {}, "pass": True}
+        qa.qa_backend = "cpu_fast"
+        qa.qa_device = "cuda:0"
+        qa.qa_gpu_fallback = True
+        qa.qa_gpu_stats = None
+        qa.check_finite()
+        qa.check_velocity(vmax=self.thresholds.velocity_max_m_s)
+        g = self.geometry
+        screw_recess = AK.trimesh.Trimesh(
+            vertices=np.asarray(g.screw_recess_points), process=False)
+        qa.check_penetration([
+            ("allen_key", g.tip_local_mesh, "screw", g.screw_local_mesh),
+            ("screw", screw_recess, "allen_key", g.key_local_mesh),
+        ], tol=0.0005, n_samples=240)
+        for stem, (mesh, center) in g.block_meshes.items():
+            AK.HP.pen_static_fast(
+                qa, "allen_key", g.key_local_mesh, mesh, center,
+                f"allen_key->{stem}", tol=0.0010)
+        penetration = qa.report["checks"]["penetration"]
+        zmin = min(row.key_lowest_z_m - g.table_z_m for row in self.history)
+        penetration["pairs"]["allen_key->table_top"] = {
+            "min_vertex_z_above_top_mm": round(zmin / MM, 3),
+            "pass": bool(zmin > -0.0010)}
+        times, overlap = AK.pad_key_overlap(
+            Path("."), g.key_box_center, g.key_box_half,
+            states=(qa.t, qa.labels, qa.body_q))
+        for side, name in enumerate((
+                "fr3_leftfinger_pad->key_leg",
+                "fr3_rightfinger_pad->key_leg")):
+            index = int(np.argmax(overlap[:, side]))
+            penetration["pairs"][name] = {
+                "max_depth_mm": round(
+                    float(max(overlap[index, side], 0.0)) / MM, 3),
+                "at_t": round(float(times[index]), 2),
+                "tolerance_mm": 0.75,
+                "pass": bool(overlap[index, side] < 0.00075)}
+        penetration["pass"] = bool(all(
+            value.get("pass", True)
+            for value in penetration["pairs"].values()))
+        qa.check_envelope(
+            ["allen_key", "screw"], g.envelope_low, g.envelope_high)
+        self._geometry_report = qa.report["checks"]
+        return self._geometry_report
+
+    def export_evidence(self, path):
+        payload = {
+            "events": self.events,
+            "probe_windows": self._probe_windows,
+            "frames": len(self.history),
+            "geometry_checks": self._geometry_report,
+        }
+        Path(path).write_text(json.dumps(payload, indent=2, allow_nan=False))

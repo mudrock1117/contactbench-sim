@@ -6,6 +6,237 @@ import numpy as np
 from force_bench.geometry import world_T
 
 
+MM = 1.0e-3
+
+
+def _allen_runtime_report(runtime, timestamp):
+    """Evaluate original task evidence collected at the 60 Hz physics cadence."""
+    rows = list(runtime.history)
+    if not rows:
+        return {"status": "unvalidated", "success": None,
+                "strict_success": None, "physical_success": None,
+                "source": "allen_key_policy_runtime",
+                "unsupported_checks": ["no 60 Hz policy physics evidence"],
+                "reason": "policy physics produced no frames"}
+    th = runtime.thresholds
+    t = np.asarray([row.timestamp for row in rows])
+    q = np.degrees([row.screw_angle_rad for row in rows])
+    z = np.asarray([row.screw_head_rise_m for row in rows])
+    tau = np.abs([row.drive_torque_Nm for row in rows])
+    pads = np.asarray([row.pad_forces_N for row in rows])
+    inserted = np.asarray([row.inserted for row in rows], bool)
+    seated = np.asarray([row.seated for row in rows], bool)
+    table = np.asarray([row.key_table_force_N for row in rows])
+    table_z = np.asarray([row.key_table_vertical_N for row in rows])
+    block = np.asarray([row.key_block_force_N for row in rows])
+    key_screw = np.asarray([row.key_screw_force_N for row in rows])
+    robot_key = np.asarray([row.robot_key_force_N for row in rows])
+    robot_screw = np.asarray([row.robot_screw_force_N for row in rows])
+    com_z = np.asarray([row.tool_com_z_m for row in rows])
+    checks = {}
+    unsupported = []
+
+    if runtime.in_hand:
+        held = table < 0.01
+        both = float(np.mean(
+            (pads[held, 0] > 0.5) & (pads[held, 1] > 0.5))) if held.any() else 0.0
+        checks["picked_up_from_table"] = {
+            "pass": bool(both > 0.98 and float(table.max()) < 0.01),
+            "start_mode": "free_tool_in_hand",
+            "both_pads_loaded_fraction": both,
+            "table_contact_max_N": float(table.max())}
+    else:
+        start = t <= t[0] + 0.2
+        carried = (com_z > com_z[0] + 0.010) & (table < 0.01)
+        both = float(np.mean(
+            (pads[carried, 0] > 0.5) & (pads[carried, 1] > 0.5)
+        )) if carried.any() else 0.0
+        rise = float((com_z.max() - com_z[0]) / MM)
+        checks["picked_up_from_table"] = {
+            "pass": bool(start.any()
+                         and abs(float(table_z[start].mean())
+                                 - runtime.key_weight_N)
+                         < 0.3 * runtime.key_weight_N
+                         and rise > 50.0 and both > 0.98),
+            "table_support_at_start_N": float(table_z[start].mean()),
+            "key_weight_N": runtime.key_weight_N,
+            "lift_mm": rise,
+            "both_pads_loaded_fraction_while_carried": both}
+
+    turned = float(q[-1] - q[0])
+    peak_seat_tau = float(tau[seated & inserted].max()) if (
+        seated & inserted).any() else 0.0
+    checks["screw_tightened"] = {
+        "pass": bool(seated.any() and q[-1] >= -1.0
+                     and turned >= th.turn_min_deg
+                     and abs(z[-1]) < th.head_rise_tolerance_m
+                     and peak_seat_tau >= th.drive_torque_min_Nm),
+        "turned_deg": turned, "turned_min_deg": th.turn_min_deg,
+        "final_angle_deg": float(q[-1]),
+        "head_rise_mm": float(z[-1] / MM),
+        "seating_drive_torque_mNm": peak_seat_tau * 1000.0,
+        "seating_torque_min_mNm": th.drive_torque_min_Nm * 1000.0}
+
+    if runtime._probe_complete:
+        moves = {row["name"]: row["max_rotation_deg"]
+                 for row in runtime._probe_windows}
+        probe_pass = all(
+            0.0 <= moves.get(name, -1.0) < th.probe_max_rotation_deg
+            for name in ("loosen_way", "tighten_way"))
+        checks["stationary_under_small_torque"] = {
+            "pass": bool(probe_pass), "max_rotation_deg": moves,
+            "probe_torque_mNm": th.probe_torque_Nm * 1000.0,
+            "threshold_deg": th.probe_max_rotation_deg}
+    else:
+        unsupported.append("stationary_under_small_torque: post-policy two-way probe not run")
+
+    driving = inserted & (tau >= th.drive_contact_min_Nm)
+    pads_on = float(np.mean(
+        (pads[driving, 0] > 0.5) & (pads[driving, 1] > 0.5)
+    )) if driving.any() else 0.0
+    out = ~inserted
+    rot_out = float(np.abs(np.diff(q))[out[1:] & out[:-1]].sum())
+    checks["turned_by_the_tool_in_hand"] = {
+        "pass": bool(driving.any() and pads_on > 0.98
+                     and float(tau.max()) > th.drive_contact_min_Nm
+                     and float(robot_screw.max()) < th.contact_free_N
+                     and rot_out < 2.0),
+        "both_pads_loaded_fraction_while_driving": pads_on,
+        "peak_drive_torque_mNm": float(tau.max() * 1000.0),
+        "robot_screw_contact_max_N": float(robot_screw.max()),
+        "screw_rotation_with_key_out_deg": rot_out}
+
+    engaged = inserted
+    checks["no_cam_out"] = {
+        "pass": bool(engaged.any()
+                     and max(row.flats_error_deg for row in rows
+                             if row.inserted) < th.flats_error_deg
+                     and max(row.radial_error_m for row in rows
+                             if row.inserted) < th.radial_error_m),
+        "key_vs_recess_flats_max_deg": (
+            max(row.flats_error_deg for row in rows if row.inserted)
+            if engaged.any() else None),
+        "key_end_off_axis_max_mm": (
+            max(row.radial_error_m for row in rows if row.inserted) / MM
+            if engaged.any() else None),
+        "threshold_deg": th.flats_error_deg,
+        "threshold_radial_mm": th.radial_error_m / MM}
+
+    last_engaged = int(np.flatnonzero(engaged)[-1]) if engaged.any() else None
+    after = (np.arange(len(rows)) > last_engaged
+             if last_engaged is not None else np.zeros(len(rows), bool))
+    rise_after = (
+        float((rows[last_engaged + 1].key_end_world[2]
+               - (runtime.head_top_z_m
+                  + rows[last_engaged + 1].screw_head_rise_m)) / MM)
+        if last_engaged is not None and last_engaged + 1 < len(rows) else -np.inf)
+    final_distance = float(
+        np.linalg.norm(rows[-1].key_end_world[:2] - runtime.screw_xy) / MM)
+    checks["key_off_screw"] = {
+        "pass": bool(after.any()
+                     and float(key_screw[after].max()) < th.contact_free_N
+                     and rise_after > 10.0 and final_distance > 30.0),
+        "key_screw_contact_after_extract_max_N": (
+            float(key_screw[after].max()) if after.any() else None),
+        "key_end_above_head_after_extract_mm": rise_after,
+        "key_end_distance_from_screw_axis_final_mm": final_distance}
+
+    final_window = t >= t[-1] - max(th.stop_duration_s, 0.4)
+    support = float(table_z[final_window].mean())
+    initial_xy = runtime._initial_tool_xy
+    final_xy = rows[-1].tool_world[:2, 3]
+    displacement = float(np.linalg.norm(final_xy - initial_xy) / MM)
+    max_tool_speed = float(max(
+        row.tool_linear_speed_m_s for row, use in zip(rows, final_window) if use))
+    checks["key_returned_to_table"] = {
+        "pass": bool(abs(support - runtime.key_weight_N)
+                     < 0.25 * runtime.key_weight_N
+                     and min(row.key_flat_cos for row, use in zip(rows, final_window)
+                             if use) > 0.97
+                     and abs(min(row.key_lowest_z_m
+                                 - runtime.geometry.table_z_m
+                                 for row, use in zip(rows, final_window)
+                                 if use)) < 0.001
+                     and displacement < 30.0
+                     and max_tool_speed < 0.002
+                     and float(block[final_window].max()) < 0.01
+                     and float(key_screw[final_window].max()) < 0.01),
+        "table_support_final_N": support,
+        "key_weight_N": runtime.key_weight_N,
+        "distance_from_start_mm": displacement,
+        "key_speed_final_mm_s": max_tool_speed / MM}
+
+    released = runtime._release_tcp is not None
+    retreat = (0.0 if not released else float(np.linalg.norm(
+        rows[-1].tcp_world[:3, 3] - runtime._release_tcp)))
+    release_mask = (
+        t >= runtime._release_timestamp if released
+        else np.zeros(len(rows), bool))
+    contact_after = (
+        float((robot_key + robot_screw)[release_mask].max())
+        if release_mask.any() else np.inf)
+    checks["released_and_clear"] = {
+        "pass": bool(released and retreat >= th.retreat_min_m
+                     and contact_after < th.contact_free_N),
+        "tcp_moved_from_release_mm": retreat / MM,
+        "min_move_mm": th.retreat_min_m / MM,
+        "robot_contact_after_release_max_N": contact_after}
+    still = (0.0 if runtime._still_since is None
+             else rows[-1].timestamp - runtime._still_since)
+    checks["robot_stopped"] = {
+        "pass": bool(still >= th.stop_duration_s),
+        "stationary_duration_s": still,
+        "required_duration_s": th.stop_duration_s,
+        "max_link_speed_last_frame_m_s":
+            rows[-1].robot_max_link_speed_m_s}
+
+    geometry = runtime._geometry_report
+    if geometry is None:
+        unsupported.extend([
+            "finite: strict 60 Hz body history check not run",
+            "velocity_spikes: strict displacement-speed check not run",
+            "penetration: original mesh/SAT check not run",
+            "workspace_envelope: original body-history check not run"])
+    else:
+        for name in ("finite", "velocity_spikes", "penetration",
+                     "workspace_envelope"):
+            if name not in geometry:
+                unsupported.append(f"{name}: geometry report missing")
+    task_complete = len(checks) == 9 and runtime._probe_complete
+    task_pass = task_complete and all(
+        bool(value["pass"]) for value in checks.values())
+    physics_complete = geometry is not None and all(
+        name in geometry for name in (
+            "finite", "velocity_spikes", "penetration", "workspace_envelope"))
+    physics_pass = physics_complete and all(
+        bool(geometry[name]["pass"]) for name in (
+            "finite", "velocity_spikes", "penetration", "workspace_envelope"))
+    strict = (bool(task_pass and physics_pass)
+              if task_complete and physics_complete else None)
+    physical_subset_names = (
+        "screw_tightened", "turned_by_the_tool_in_hand",
+        "no_cam_out", "key_off_screw", "released_and_clear", "robot_stopped")
+    physical = bool(all(checks[name]["pass"]
+                        for name in physical_subset_names))
+    return {
+        "status": ("strict_pass" if strict is True else
+                   "strict_fail" if strict is False else
+                   "physical_pass" if physical else "physical_fail"),
+        "success": strict, "strict_success": strict,
+        "physical_success": physical,
+        "source": "allen_key_policy_runtime_60hz",
+        "timestamp": float(timestamp), "checks": checks,
+        "physics_checks": geometry or {},
+        "unsupported_checks": unsupported,
+        "events": list(runtime.events),
+        "reason": (
+            "all original task and physics checks passed"
+            if strict is True else
+            "complete evidence exists and at least one strict check failed"
+            if strict is False else
+            "strict QA requires explicit post-policy probe and geometry evaluation")}
+
+
 class AllenKeyPolicyEvaluator:
     """Conservative physical evaluator; never promotes its subset to paper QA."""
 
@@ -25,6 +256,9 @@ class AllenKeyPolicyEvaluator:
         return (world_T(pose) @ np.asarray(spec["T_link7_tcp"], float))[:3, 3]
 
     def __call__(self, scene, rig, timestamp):
+        runtime = getattr(rig, "policy_physics", None)
+        if runtime is not None and runtime.enabled:
+            return _allen_runtime_report(runtime, timestamp)
         spec = getattr(rig, "policy_qa_spec", None)
         if not spec or spec.get("kind") != "allen_key":
             return {"status": "unvalidated", "success": None,

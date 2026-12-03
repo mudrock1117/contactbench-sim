@@ -39,6 +39,8 @@ class PolicyEnvConfig:
     tactile_hz: float = 12.0
     tactile_size: int = 16
     time_config: PolicyTimeConfig | None = None
+    enable_task_physics: bool = False
+    enable_strict_qa: bool = False
 
     def __post_init__(self):
         if self.control_hz <= 0 or self.max_steps < 1:
@@ -55,6 +57,8 @@ class PolicyEnvConfig:
                 not np.isclose(self.control_hz, self.time_config.policy_hz) or
                 self.observation_horizon != self.time_config.observation_horizon):
             raise ValueError("online control_hz/history must match PolicyTimeConfig")
+        if self.enable_strict_qa and not self.enable_task_physics:
+            raise ValueError("strict Allen-key QA requires task physics")
 
 
 class ClosedLoopPolicyEnv:
@@ -83,6 +87,7 @@ class ClosedLoopPolicyEnv:
         self.seed = int(seed)
         self.eef_action_config = eef_action_config
         self.scene = self.rig = self.action_adapter = self.observer = None
+        self.task_physics = None
         self.collector = None
         self.t = 0.0
         self.steps = 0
@@ -94,11 +99,24 @@ class ClosedLoopPolicyEnv:
         self._tactile_latest = None
 
     def reset(self):
+        old_runtime = getattr(self, "task_physics", None)
+        if old_runtime is not None:
+            old_runtime.restore()
         if self.collector is not None:
             self._finish_collection({"status": "unvalidated", "success": None,
                                      "source": "policy_reset", "reason": "environment reset"})
         self.scene = self.scene_factory()
         self.rig = self.scene.rig
+        self.task_physics = (
+            getattr(self.scene, "task_physics", None)
+            or getattr(self.rig, "policy_physics", None))
+        if self.config.enable_task_physics:
+            if self.task_physics is None:
+                raise ValueError("scene does not expose a structured policy physics interface")
+            self.task_physics.reset()
+            self.task_physics.enable()
+        else:
+            self.task_physics = None
         if self.config.time_config is not None and not np.isclose(
                 self.rig.fps, self.config.time_config.physics_hz):
             raise ValueError("Rig state rate must match PolicyTimeConfig.physics_hz")
@@ -283,6 +301,14 @@ class ClosedLoopPolicyEnv:
             gel_forces = {}
             sample_gels(self.rig.s0, frame_dt, gel_forces, solver_forces)
             self.rig.last_forces.update(gel_forces)
+        if self.task_physics is not None:
+            self.task_physics.after_physics_frame(self.t)
+
+    def physical_state(self):
+        """Privileged evaluator state; deliberately excluded from observe()."""
+        if self.task_physics is None:
+            return None
+        return self.task_physics.latest
 
     def step(self, action):
         if self.rig is None or self.done:
@@ -298,6 +324,7 @@ class ClosedLoopPolicyEnv:
                     self.done = True
                 observation = self.observe()
                 info = {"action_success": False, "reason": result.reason,
+                        "action_diagnostics": result.diagnostics,
                         "command_timestamp": command_time, "effective_until": self.t,
                         "truncated": False, "expert_replay_supported": False}
                 if self.done:
@@ -337,6 +364,7 @@ class ClosedLoopPolicyEnv:
             observation = self._with_history(observation)
             info = {"action_success": True, "action_clipped": result.clipped,
                     "joint_target": result.joint_target,
+                    "action_diagnostics": result.diagnostics,
                     "command_timestamp": command_time, "effective_until": self.t,
                     "truncated": truncated, "expert_replay_supported": False,
                     "evaluation": evaluation}
@@ -348,6 +376,8 @@ class ClosedLoopPolicyEnv:
             return observation, float(terminated), terminated, truncated and not terminated, info
         except Exception as error:
             self.last_error, self.done = f"{type(error).__name__}: {error}", True
+            if self.task_physics is not None:
+                self.task_physics.restore()
             if self.collector is not None:
                 self._finish_collection({"status": "failed", "success": False,
                                          "strict_success": False,
@@ -372,12 +402,49 @@ class ClosedLoopPolicyEnv:
         """Execute exactly the next action from the current prediction chunk."""
         return self.step(self.chunk_executor.pop())
 
-    def evaluate(self):
-        """Run an explicitly supplied task evaluator; never invent success."""
+    def run_post_policy_probe(self):
+        """Run the original two-way screw probe after policy execution only.
+
+        Probe frames advance real physics but are excluded from policy step
+        counts and never enter policy observations or action selection.
+        """
+        runtime = self.task_physics
+        if runtime is None:
+            raise RuntimeError("task physics is disabled")
+        if not runtime.can_probe():
+            raise RuntimeError("post-policy probe preconditions are not met")
+        frames = int(round(runtime.thresholds.probe_window_s * self.rig.fps))
+        for name, torque in (
+                ("loosen_way", -runtime.thresholds.probe_torque_Nm),
+                ("tighten_way", runtime.thresholds.probe_torque_Nm)):
+            runtime.start_probe_window(name, torque)
+            for _ in range(frames):
+                self._physics_frame()
+            runtime.finish_probe_window()
+        runtime.thread.probe = 0.0
+        for _ in range(int(round(0.3 * self.rig.fps))):
+            self._physics_frame()
+        return tuple(runtime._probe_windows)
+
+    def evaluate(self, *, run_post_policy_probe=False, run_geometry_qa=False):
+        """Run independent QA; expensive/probing checks require explicit opt-in."""
+        run_post_policy_probe = (
+            bool(run_post_policy_probe) or self.config.enable_strict_qa)
+        run_geometry_qa = (
+            bool(run_geometry_qa) or self.config.enable_strict_qa)
+        if run_post_policy_probe:
+            self.run_post_policy_probe()
+        if run_geometry_qa:
+            if self.task_physics is None:
+                raise RuntimeError("task physics is disabled")
+            self.task_physics.geometry_checks()
         report = self._run_evaluator()
         path = getattr(self, "episode_path", None)
         if path is not None:
             atomic_json(Path(path) / "policy_evaluation.json", report)
+            if self.task_physics is not None:
+                self.task_physics.export_evidence(
+                    Path(path) / "allen_key_policy_evidence.json")
         return report
 
     def _run_evaluator(self):
@@ -398,6 +465,8 @@ class ClosedLoopPolicyEnv:
         return self.episode_path
 
     def close(self):
+        if self.task_physics is not None:
+            self.task_physics.restore()
         if self.collector is not None:
             self._finish_collection({"status": "unvalidated", "success": None,
                                      "source": "policy_close", "reason": "environment closed"})
