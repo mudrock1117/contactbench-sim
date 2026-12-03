@@ -309,7 +309,17 @@ def _allen_runtime_report(runtime, timestamp):
             if name not in pairs:
                 unsupported.append(f"penetration pair {name}: missing")
 
-    gel_checks,gel_unsupported,gel_not_applicable=runtime.gel_integrity_checks(held)
+    if geometry is not None:
+        gel_checks,gel_unsupported,gel_not_applicable=(
+            runtime.gel_integrity_checks(held))
+    elif getattr(runtime.rig,"gel_sensors",{}):
+        gel_checks,gel_not_applicable={},[]
+        gel_unsupported=[
+            "GelSight integrity gates require explicit strict geometry evaluation"]
+    else:
+        gel_checks,gel_unsupported={},[]
+        gel_not_applicable=[
+            "gel_pads_loaded","gel_coulomb_bounded","gel_probe_crosscheck"]
     unsupported.extend(gel_unsupported)
     not_applicable.extend(gel_not_applicable)
     integrity=dict(geometry or {})
