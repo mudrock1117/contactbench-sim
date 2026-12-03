@@ -144,6 +144,8 @@ def _allen_runtime_report(runtime, timestamp):
         "final_angle_deg":float(q[-1]),"head_rise_mm":float(z[-1]/MM),
         "seating_drive_torque_mNm":(
             None if peak_seat is None else peak_seat*1000.0),
+        "seating_drive_torque_status":(
+            "measured" if peak_seat is not None else "not_measured"),
         "seating_sample_count":int(seating.sum()),
         "seating_torque_min_mNm":th.drive_torque_min_Nm*1000.0}
     if peak_seat is None:
@@ -212,6 +214,8 @@ def _allen_runtime_report(runtime, timestamp):
             float(key_screw[post_extract].max())
             if post_extract.any() else None),
         "key_end_above_head_after_extract_mm":clearance,
+        "key_end_above_head_status":(
+            "measured" if clearance is not None else "not_measured"),
         "post_extract_sample_count":int(post_extract.sum()),
         "key_end_distance_from_screw_axis_final_mm":final_distance}
     if extract is None:
@@ -262,7 +266,11 @@ def _allen_runtime_report(runtime, timestamp):
         "tcp_moved_from_release_mm":(
             None if retreat is None else retreat/MM),
         "min_move_mm":th.retreat_min_m/MM,
-        "robot_contact_clear_window_max_N":contact_after}
+        "robot_contact_clear_window_max_N":contact_after,
+        "robot_contact_after_release_max_N":contact_after,
+        "robot_contact_after_release_status":(
+            "measured" if contact_after is not None else "not_measured"),
+        "post_release_sample_count":int(clear.sum())}
     if not clear.any() or retreat is None:
         checks["released_and_clear"]["pass"]=None
         unsupported.append("released_and_clear: clear/still window unavailable")
