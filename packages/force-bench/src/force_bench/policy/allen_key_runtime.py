@@ -151,6 +151,12 @@ class AllenKeyPolicyRuntime:
         self._probe_max_move_deg = 0.0
         self._probe_complete = False
         self._geometry_report = None
+        self._probe_geometry_report = None
+        self.policy_end_history_index = None
+        self.policy_end_timestamp = None
+        self.policy_end_state = None
+        self.probe_start_history_index = None
+        self.gel_solver_force_history = []
 
     def enable(self):
         self.enabled = True
@@ -353,12 +359,100 @@ class AllenKeyPolicyRuntime:
         self.latest = snapshot
         self.history.append(snapshot)
         self.body_q_history.append(body_q.copy())
+        if getattr(self.rig, "gel_sensors", {}):
+            last=getattr(self.rig, "last_forces", {})
+            self.gel_solver_force_history.append({
+                "gel_left":float(last.get("gel_left", np.nan)),
+                "gel_right":float(last.get("gel_right", np.nan))})
+        else:
+            self.gel_solver_force_history.append(None)
         self.body_qd_history.append(body_qd.copy())
         self._last_tool_position = tool[:3, 3].copy()
         self._last_timestamp = float(timestamp)
         self._update_stiffness(snapshot)
         self._update_preload(snapshot)
         return snapshot
+
+    def freeze_policy_end(self):
+        """Freeze the main rollout boundary before any evaluator probe frames."""
+        if self.policy_end_history_index is not None:
+            return self.policy_end_history_index
+        self.policy_end_history_index=len(self.history)
+        self.probe_start_history_index=len(self.history)
+        self.policy_end_timestamp=(
+            None if not self.history else float(self.history[-1].timestamp))
+        self.policy_end_state=(
+            None if not self.history else self.history[-1])
+        self.events.append({
+            "event":"policy_end","history_index":self.policy_end_history_index,
+            "timestamp":self.policy_end_timestamp})
+        return self.policy_end_history_index
+
+    def main_history(self):
+        end=(len(self.history) if self.policy_end_history_index is None
+             else self.policy_end_history_index)
+        return list(self.history[:end])
+
+    def gel_integrity_checks(self, held_mask):
+        """Original GelSight gates, evaluated without file/render side effects."""
+        if not getattr(self.rig, "gel_sensors", {}):
+            return {}, [], [
+                "gel_pads_loaded","gel_coulomb_bounded","gel_probe_crosscheck"]
+        names=("gel_left","gel_right")
+        frames=getattr(self.rig,"tactile_frames",{})
+        end=len(self.main_history())
+        if any(name not in frames or len(frames[name])<end for name in names):
+            return {}, [
+                "gel_pads_loaded","gel_coulomb_bounded","gel_probe_crosscheck"], []
+        held=np.asarray(held_mask,bool)
+        if held.shape!=(end,) or not held.any():
+            return {}, [
+                "gel_pads_loaded: holding window unavailable",
+                "gel_probe_crosscheck: holding window unavailable"], []
+        cfg=self.rig.gel_config
+        checks={}
+        loaded_ok=True
+        coulomb_ok=True
+        ratios={}
+        details={}
+        solver=self.gel_solver_force_history[:end]
+        solver_complete=(len(solver)==end and all(
+            row is not None and all(np.isfinite(row.get(name,np.nan))
+                                    for name in names) for row in solver))
+        for name in names:
+            selected=frames[name][:end]
+            force=np.asarray([fr.total_normal_force_n for fr in selected],float)
+            fw=force[held]
+            loaded_ok &= bool(fw.mean()>0.5 and (fw>0.1).mean()>=0.85)
+            for fr in selected:
+                shear=np.linalg.norm(fr.shear_traction_pa,axis=0)
+                bound=cfg.friction_coefficient*fr.pressure_pa+1.0
+                if (shear>bound*1.05+50.0).any():
+                    coulomb_ok=False
+            detail={"mean_N":float(fw.mean()),
+                    "contact_fraction":float((fw>0.1).mean())}
+            if solver_complete:
+                probe=np.asarray([row[name] for row in solver],float)
+                valid=held&(force>0.1)&(probe>0.1)
+                if valid.any():
+                    ratios[name]=float((probe[valid]/force[valid]).mean())
+                    detail["probe_over_sensor"]=ratios[name]
+            details[name]=detail
+        checks["gel_pads_loaded"]={
+            "pass":bool(loaded_ok),"min_mean_force_N":0.5,
+            "minimum_contact_fraction":0.85,**details}
+        checks["gel_coulomb_bounded"]={
+            "pass":bool(coulomb_ok),"mu":float(cfg.friction_coefficient),
+            "formula":"|shear| <= (mu*pressure+1)*1.05+50 Pa"}
+        unsupported=[]
+        if solver_complete and len(ratios)==2:
+            checks["gel_probe_crosscheck"]={
+                "pass":bool(all(0.5<=value<=2.0 for value in ratios.values())),
+                "bracket":[0.5,2.0],"ratios":ratios}
+        else:
+            unsupported.append(
+                "gel_probe_crosscheck: same-frame finite solver-force evidence unavailable")
+        return checks,unsupported,[]
 
     def can_probe(self):
         if self.latest is None or self._release_tcp is None:
@@ -401,9 +495,11 @@ class AllenKeyPolicyRuntime:
         from force_bench.qa import RolloutQA
         from force_bench.appendix_tasks import _allen_key as AK
         qa = RolloutQA.__new__(RolloutQA)
-        qa.t = np.asarray([row.timestamp for row in self.history], float)
-        qa.body_q = np.asarray(self.body_q_history)
-        qa.body_qd = np.asarray(self.body_qd_history)
+        end=(len(self.history) if self.policy_end_history_index is None
+             else self.policy_end_history_index)
+        qa.t = np.asarray([row.timestamp for row in self.history[:end]], float)
+        qa.body_q = np.asarray(self.body_q_history[:end])
+        qa.body_qd = np.asarray(self.body_qd_history[:end])
         qa.labels = list(self.rig.model.body_label)
         qa.report = {"checks": {}, "pass": True}
         qa.qa_backend = "cpu_fast"
@@ -424,7 +520,8 @@ class AllenKeyPolicyRuntime:
                 qa, "allen_key", g.key_local_mesh, mesh, center,
                 f"allen_key->{stem}", tol=0.0010)
         penetration = qa.report["checks"]["penetration"]
-        zmin = min(row.key_lowest_z_m - g.table_z_m for row in self.history)
+        zmin = min(row.key_lowest_z_m - g.table_z_m
+                   for row in self.history[:end])
         penetration["pairs"]["allen_key->table_top"] = {
             "min_vertex_z_above_top_mm": round(zmin / MM, 3),
             "pass": bool(zmin > -0.0010)}
@@ -447,6 +544,9 @@ class AllenKeyPolicyRuntime:
         qa.check_envelope(
             ["allen_key", "screw"], g.envelope_low, g.envelope_high)
         self._geometry_report = qa.report["checks"]
+        self._geometry_report["coverage"]={
+            "history":"main_policy_only","frames":int(end),
+            "probe_frames_excluded":int(len(self.history)-end)}
         return self._geometry_report
 
     def export_evidence(self, path):
@@ -454,6 +554,12 @@ class AllenKeyPolicyRuntime:
             "events": self.events,
             "probe_windows": self._probe_windows,
             "frames": len(self.history),
+            "policy_frames": (len(self.history)
+                if self.policy_end_history_index is None
+                else self.policy_end_history_index),
+            "probe_frames": (0 if self.policy_end_history_index is None
+                else len(self.history)-self.policy_end_history_index),
+            "policy_end_timestamp": self.policy_end_timestamp,
             "geometry_checks": self._geometry_report,
         }
         Path(path).write_text(json.dumps(payload, indent=2, allow_nan=False))
