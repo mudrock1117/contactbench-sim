@@ -331,7 +331,6 @@ def main(argv=None):
             **counters.as_dict(),
             "prediction_horizon": 16,
             "execution_horizon": (
-                args.execution_horizon
                 args.execution_horizon if relative_mode else 1),
             "physics_steps": physics_steps,
             "simulated_duration_s": policy_duration,
