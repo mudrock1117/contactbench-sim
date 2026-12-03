@@ -8,6 +8,8 @@ from force_bench.data.timebase import PolicyFrameScheduler, PolicyTimeConfig
 from force_bench.policy.allen_key_events import detect_allen_key_events
 from force_bench.policy.allen_key_runtime import AllenKeyPolicyRuntime
 from force_bench.policy.env import ClosedLoopPolicyEnv, PolicyEnvConfig
+from force_bench.policy.evaluation import (
+    classify_required_evidence, validate_evaluation_report)
 
 
 def _row(index, *, inserted=False, table=0.0, pads=(1.0, 1.0),
@@ -106,3 +108,69 @@ def test_877_policy_actions_still_schedule_4385_physics_frames():
         physics_hz=60,policy_hz=12,observation_horizon=2,action_horizon=16)
     scheduler=PolicyFrameScheduler(timing)
     assert sum(scheduler.pop() for _ in range(877))==4385
+
+
+def test_missing_gelsight_gate_cannot_be_strict_success():
+    required=["finite","gel_pads_loaded","gel_coulomb_bounded",
+              "gel_probe_crosscheck"]
+    strict,measured,failed,unsupported=classify_required_evidence(
+        required,{},{"finite":{"pass":True},
+                     "gel_pads_loaded":{"pass":True},
+                     "gel_coulomb_bounded":{"pass":True}},[])
+    assert strict is None
+    assert failed==[]
+    assert "gel_probe_crosscheck" not in measured
+    assert any("gel_probe_crosscheck" in item for item in unsupported)
+
+
+def test_missing_penetration_pair_is_unsupported_not_fabricated():
+    strict,_,failed,unsupported=classify_required_evidence(
+        ["finite","penetration_pair:allen_key->screw"],
+        {},{"finite":{"pass":True}},
+        ["penetration pair allen_key->screw: missing"])
+    assert strict is None
+    assert not failed
+    assert unsupported
+
+
+def test_measured_failure_wins_over_other_missing_evidence():
+    strict,_,failed,unsupported=classify_required_evidence(
+        ["screw_tightened","gel_probe_crosscheck"],
+        {"screw_tightened":{"pass":False}}, {}, [])
+    assert strict is False
+    assert failed==["screw_tightened"]
+    assert any("gel_probe_crosscheck" in item for item in unsupported)
+
+
+def test_unknown_evidence_remains_json_null_not_false_or_zero():
+    report={"strict_success":None,
+            "checks":{"key_off_screw":{"pass":None,
+                                      "height_mm":None}}}
+    assert validate_evaluation_report(report) is report
+
+
+def test_nonfinite_physical_evidence_is_still_rejected():
+    with pytest.raises(ValueError,match="non-finite"):
+        validate_evaluation_report({
+            "strict_success":None,
+            "checks":{"key_off_screw":{"height_mm":np.inf}}})
+
+
+def test_high_release_event_is_measured_not_silently_accepted_as_placement():
+    rows=[_row(i) for i in range(8)]
+    rows += [_row(i,fingers=(0.04,0.04),pads=(0.0,0.0),
+                 table=0.0) for i in range(8,40)]
+    result=_events(rows)
+    assert result["events"]["tool_release"]["status"]=="measured"
+    # Height acceptance belongs to strict evaluation and is not invented by
+    # the event detector from a later resting state.
+    assert "set_down_height_mm" not in (
+        result["events"]["tool_release"]["evidence"])
+
+
+def test_incomplete_extraction_is_distinct_from_unmeasured_insertion():
+    never_inserted=_events([_row(i) for i in range(8)])
+    assert never_inserted["events"]["final_extraction_candidate"]["status"]=="not_measured"
+    still_inserted=_events([
+        _row(i,inserted=True,key_screw=1.0) for i in range(8)])
+    assert still_inserted["events"]["final_extraction_candidate"]["status"]=="incomplete"
