@@ -6,11 +6,10 @@ import json
 
 import numpy as np
 import torch
-from hydra.utils import instantiate
-
 from .diagnostics import (
     action_error, model_state_fingerprint, predict_with_seed, tensor_summary)
 from .official import validate_checkpoint_contract, workspace_from_yaml
+from .official_dataset import instantiate_evaluation_dataset
 from .transport import InferenceClient
 
 
@@ -36,7 +35,8 @@ def main(argv=None):
     checkpoint_state=validate_checkpoint_contract(
         workspace.cfg,payload,workspace=workspace)
     policy=(getattr(workspace,"ema_model",None) or workspace.model).to(args.device).eval()
-    dataset=instantiate(workspace.cfg.task.dataset,split=args.split)
+    dataset=instantiate_evaluation_dataset(
+        workspace.cfg.task.dataset,args.split)
     item=dataset[args.index]
     image_float=item["obs"]["wrist_rgb"]
     agent=item["obs"]["agent_pos"]
@@ -75,6 +75,9 @@ def main(argv=None):
                   "agent_pos":tensor_summary(agent_np)},
         "local_model":model_state_fingerprint(policy),
         "checkpoint_state":checkpoint_state,
+        "training_episode_id":workspace.cfg.get(
+            "contactbench_contract",{}).get("train_episode_id"),
+        "evaluation_dataset_identity":dataset.dataset_identity,
         "comparisons":comparisons}
     text=json.dumps(report,indent=2,allow_nan=False)
     if args.output:
