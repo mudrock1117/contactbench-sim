@@ -41,6 +41,22 @@ def validate_evaluation_report(report):
     return report
 
 
+
+def classify_required_evidence(required, checks, integrity, unsupported=()):
+    """Return strict tri-state without promoting missing evidence to failure/pass."""
+    def entry(name):
+        return checks[name] if name in checks else integrity.get(name)
+    measured=[name for name in required
+              if entry(name) is not None
+              and isinstance(entry(name).get("pass"),bool)]
+    failed=[name for name in measured if entry(name)["pass"] is False]
+    missing=[name for name in required if name not in measured]
+    reasons=list(unsupported)+[
+        f"{name}: required check not measured" for name in missing]
+    reasons=list(dict.fromkeys(reasons))
+    strict=False if failed else None if reasons else True
+    return strict,measured,failed,reasons
+
 def _allen_runtime_report(runtime, timestamp):
     """Conservative Appendix QA over frozen main-policy 60 Hz evidence."""
     rows=runtime.main_history()
@@ -308,22 +324,8 @@ def _allen_runtime_report(runtime, timestamp):
         required_integrity.extend(
             ("gel_pads_loaded","gel_coulomb_bounded","gel_probe_crosscheck"))
     required=list(required_task)+required_integrity
-    def check_entry(name):
-        return checks[name] if name in checks else integrity.get(name)
-    measured=[name for name in required
-              if check_entry(name) is not None
-              and isinstance(check_entry(name).get("pass"),bool)]
-    failed=[name for name in measured
-            if check_entry(name)["pass"] is False]
-    missing=[name for name in required if name not in measured]
-    unsupported.extend(f"{name}: required check not measured" for name in missing)
-    unsupported=list(dict.fromkeys(unsupported))
-    if failed:
-        strict=False
-    elif unsupported:
-        strict=None
-    else:
-        strict=True
+    strict,measured,failed,unsupported=classify_required_evidence(
+        required,checks,integrity,unsupported)
     physical_subset=(
         "screw_tightened","turned_by_the_tool_in_hand","no_cam_out",
         "key_off_screw","released_and_clear","robot_stopped")
