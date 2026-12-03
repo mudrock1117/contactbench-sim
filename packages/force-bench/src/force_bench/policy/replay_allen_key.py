@@ -325,7 +325,9 @@ def main(argv=None):
         physics_steps = int(round(policy_duration * float(env.rig.fps)))
         report = env.evaluate(
             run_post_policy_probe=args.post_policy_probe,
-            run_geometry_qa=args.geometry_qa)
+            run_geometry_qa=args.geometry_qa,
+            evaluation_context=(
+                "partial" if args.max_actions is not None else "final"))
         summary = {
             "mode": args.mode,
             **counters.as_dict(),
