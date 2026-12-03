@@ -57,8 +57,15 @@ def classify_required_evidence(required, checks, integrity, unsupported=()):
     strict=False if failed else None if reasons else True
     return strict,measured,failed,reasons
 
-def _allen_runtime_report(runtime, timestamp):
-    """Conservative Appendix QA over frozen main-policy 60 Hz evidence."""
+def _allen_runtime_report(runtime, timestamp, evaluation_context="partial"):
+    """Conservative Appendix QA over frozen main-policy 60 Hz evidence.
+
+    partial reports retain measured failures but never claim a complete strict
+    verdict. final reports apply the strict True/False/None evidence contract.
+    """
+    evaluation_context=str(evaluation_context)
+    if evaluation_context not in ("partial","final"):
+        raise ValueError("evaluation_context must be partial or final")
     rows=runtime.main_history()
     if not rows:
         return {"status":"unvalidated","success":None,"strict_success":None,
@@ -343,8 +350,9 @@ def _allen_runtime_report(runtime, timestamp):
         required_integrity.extend(
             ("gel_pads_loaded","gel_coulomb_bounded","gel_probe_crosscheck"))
     required=list(required_task)+required_integrity
-    strict,measured,failed,unsupported=classify_required_evidence(
+    classified_strict,measured,failed,unsupported=classify_required_evidence(
         required,checks,integrity,unsupported)
+    strict=(classified_strict if evaluation_context=="final" else None)
     physical_subset=(
         "screw_tightened","turned_by_the_tool_in_hand","no_cam_out",
         "key_off_screw","released_and_clear","robot_stopped")
@@ -356,8 +364,12 @@ def _allen_runtime_report(runtime, timestamp):
                     float(runtime.history[-1].timestamp-rows[-1].timestamp))
     return {
         "evaluation_protocol_version":"allen_key_policy_qa_v2_event_windows",
+        "evaluation_context":evaluation_context,
+        "task_complete":bool(evaluation_context=="final"),
+        "classified_final_strict_success":classified_strict,
         "strict_equivalence_status":"pending_runtime_comparison",
-        "status":("strict_pass" if strict is True else
+        "status":("partial" if evaluation_context=="partial" else
+                  "strict_pass" if strict is True else
                   "strict_fail" if strict is False else
                   "physical_pass" if physical else "physical_fail"),
         "success":strict,"strict_success":strict,
@@ -417,7 +429,9 @@ class AllenKeyPolicyEvaluator:
     def __call__(self, scene, rig, timestamp):
         runtime = getattr(rig, "policy_physics", None)
         if runtime is not None and runtime.enabled:
-            return _allen_runtime_report(runtime, timestamp)
+            return _allen_runtime_report(
+                runtime,timestamp,
+                getattr(runtime,"evaluation_context","partial"))
         spec = getattr(rig, "policy_qa_spec", None)
         if not spec or spec.get("kind") != "allen_key":
             return {"status": "unvalidated", "success": None,
