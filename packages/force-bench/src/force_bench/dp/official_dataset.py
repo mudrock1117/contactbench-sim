@@ -11,7 +11,8 @@ import torch
 
 from force_bench.data.dataset import EpisodeWindowDataset, WindowSpec
 from force_bench.data.episode import discover_episodes
-from force_bench.data.timebase import PolicyTimeConfig, causal_indices
+from force_bench.data.timebase import (
+    CAUSAL_PROTOCOL, CAUSAL_PROTOCOL_LEGACY, PolicyTimeConfig, causal_indices)
 from force_bench.robot.eef_action import encode_relative_eef, relative_eef_history
 from force_bench.dp.official import activate_upstream
 from force_bench.dp.official_contract import (
@@ -154,18 +155,41 @@ class ContactBenchOfficialDPDataset(BaseImageDataset):
         self.data_path = str(data_path)
         self.split_manifest = None if split_manifest is None else str(split_manifest)
         self.camera = str(camera)
+        self.episode_id_filter = None if episode_id is None else str(episode_id)
         self.timing = PolicyTimeConfig(
-            60, float(policy_hz), int(observation_horizon), int(horizon))
+            60, float(policy_hz), int(observation_horizon), int(horizon),
+            sampling_protocol=str(sampling_protocol))
         self.horizon = int(horizon)
         self._init_kwargs = dict(
             data_path=data_path, policy_hz=policy_hz,
             observation_horizon=observation_horizon, horizon=horizon,
             camera=camera, success_only=success_only, seed=seed,
-            val_ratio=val_ratio, split_manifest=split_manifest)
+            val_ratio=val_ratio, split_manifest=split_manifest,
+            episode_id=episode_id, sampling_protocol=sampling_protocol)
         splits = resolve_episode_splits(
             data_path, split_manifest, val_ratio=val_ratio, seed=seed,
             success_only=success_only)
-        self.episode_paths = tuple(splits[split])
+        selected = list(splits[split])
+        if self.episode_id_filter is not None:
+            selected = [path for path in selected
+                        if str(_metadata(path).get("episode_id"))
+                        == self.episode_id_filter]
+            if len(selected) != 1:
+                raise ValueError(
+                    f"episode_id {self.episode_id_filter!r} matched "
+                    f"{len(selected)} episodes in declared {split} split")
+        self.episode_paths = tuple(selected)
+        identity_rows = []
+        for path in self.episode_paths:
+            metadata = _metadata(path)
+            identity_rows.append({
+                "episode_id": str(metadata.get("episode_id")),
+                "seed": metadata.get("seed"),
+                "task": metadata.get("task"),
+                "arrays_sha256": metadata.get("arrays_sha256")})
+        self.dataset_identity = hashlib.sha256(
+            json.dumps(identity_rows, sort_keys=True,
+                       separators=(",", ":")).encode()).hexdigest()
         spec = WindowSpec(
             observation_horizon=int(observation_horizon),
             action_horizon=int(horizon), camera_name=self.camera,
@@ -190,17 +214,29 @@ class ContactBenchOfficialDPDataset(BaseImageDataset):
         ep = base_episode["episode"]
         ticks = base_episode["policy_ticks"]
         h = self.timing.observation_horizon
-        state_t = ticks[anchor_index-h+1:anchor_index+1]
+        history_ticks = np.maximum(
+            np.arange(anchor_index-h+1, anchor_index+1), 0)
+        state_t = ticks[history_ticks]
         current = float(state_t[-1])
         query = official_action_query_times(
             current, policy_hz=self.timing.policy_hz, horizon=self.horizon,
             n_obs_steps=h)
         if not np.isclose(query[h-1], current):
             raise RuntimeError("official action index is not anchored at current observation")
-        idx = causal_indices(ep["timestamps"][:-1], query)
+        idx = causal_indices(
+            ep["timestamps"][:-1], query,
+            protocol=self.timing.sampling_protocol)
+        current_idx = int(causal_indices(
+            ep["timestamps"][:-1], [current],
+            protocol=self.timing.sampling_protocol)[0])
+        # Official horizon index 0 is historical for obs_horizon=2. At the
+        # initial decision no earlier command exists, so repeat action 0. The
+        # official executable slice remains indices 1:9.
+        history_slots = np.arange(self.horizon) < h - 1
+        idx = idx.copy()
+        idx[history_slots & (idx < 0)] = current_idx
         if np.any(idx < 0) or np.any(idx >= len(ep["actions"])):
             raise IndexError("official action horizon crosses episode boundary")
-        current_idx = int(causal_indices(ep["timestamps"][:-1], [current])[0])
         anchor = _pose_matrix(
             ep["action_anchor_tcp_pose_world_xyzw"][current_idx])
         actions = np.stack([
@@ -208,7 +244,9 @@ class ContactBenchOfficialDPDataset(BaseImageDataset):
                 anchor, _pose_matrix(ep["action_tcp_target_world_xyzw"][i]),
                 ep["action_gripper_width_m"][i])
             for i in idx])
-        hidx = causal_indices(ep["timestamps"][:-1], state_t)
+        hidx = causal_indices(
+            ep["timestamps"][:-1], state_t,
+            protocol=self.timing.sampling_protocol)
         hposes = np.stack([
             _pose_matrix(ep["action_anchor_tcp_pose_world_xyzw"][i])
             for i in hidx])
@@ -220,6 +258,8 @@ class ContactBenchOfficialDPDataset(BaseImageDataset):
             "timestamp": state_t.copy(),
             "action_query_timestamp": query,
             "episode_id": str(ep.metadata["episode_id"]),
+            "episode_path": str(ep.path),
+            "sampling_protocol": self.timing.sampling_protocol,
         }
 
     def __getitem__(self, index):
@@ -239,7 +279,9 @@ class ContactBenchOfficialDPDataset(BaseImageDataset):
         }
 
     def get_validation_dataset(self):
-        return type(self)(**self._init_kwargs, split="validation")
+        kwargs = dict(self._init_kwargs)
+        kwargs["episode_id"] = None
+        return type(self)(**kwargs, split="validation")
 
     def get_normalizer(self, mode="limits", **kwargs):
         if self.split != "train":

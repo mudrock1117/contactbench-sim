@@ -147,7 +147,9 @@ class EpisodeWindowDataset:
             else:
                 item["policy_ticks"] = policy_action_ticks(
                     episode["timestamps"], spec.policy_time_config)
-                first = spec.observation_horizon - 1
+                first = (spec.observation_horizon - 1
+                         if spec.policy_time_config.sampling_protocol
+                         == "causal_v1_strict" else 0)
                 last = len(item["policy_ticks"]) - spec.action_horizon
             self.samples.extend((episode_index, anchor) for anchor in range(first, last + 1))
 
@@ -193,7 +195,11 @@ class EpisodeWindowDataset:
     def _causal_images(self, stream, query_timestamps):
         """Load only causal frames; missing history is a true zero placeholder."""
         source_timestamps = stream["rgb_timestamps"]
-        indices = causal_indices(source_timestamps, query_timestamps)
+        protocol = (self.spec.policy_time_config.sampling_protocol
+                    if self.spec.policy_time_config is not None else None)
+        indices = causal_indices(
+            source_timestamps, query_timestamps,
+            **({"protocol": protocol} if protocol is not None else {}))
         valid = indices >= 0
         frames = np.zeros(
             (len(query_timestamps), *stream["shape"]), dtype=np.uint8)
@@ -256,12 +262,21 @@ class EpisodeWindowDataset:
             actions = episode["actions"][act_indices].copy()
         else:
             ticks = item["policy_ticks"]
-            state_t = ticks[anchor - h + 1:anchor + 1]
-            obs_indices = causal_indices(episode["timestamps"], state_t)
+            if (self.spec.policy_time_config.sampling_protocol
+                    == "causal_v1_strict"):
+                state_t = ticks[anchor - h + 1:anchor + 1]
+            else:
+                history_ticks = np.maximum(
+                    np.arange(anchor - h + 1, anchor + 1), 0)
+                state_t = ticks[history_ticks]
+            obs_indices = causal_indices(
+                episode["timestamps"], state_t,
+                protocol=self.spec.policy_time_config.sampling_protocol)
             action_start = ticks[anchor:anchor + a]
             action_end = action_start + self.spec.policy_time_config.policy_dt
             actions, act_indices = resample_joint_actions(
-                episode["actions"], episode["timestamps"], action_start)
+                episode["actions"], episode["timestamps"], action_start,
+                protocol=self.spec.policy_time_config.sampling_protocol)
         sample = {
             "proprio": episode["observations"][obs_indices][:, item["observation_indices"]].copy(),
             "proprio_timestamps": state_t.copy(),
@@ -331,7 +346,10 @@ class EpisodeWindowDataset:
 
         if self.spec.include_tactile_markers:
             marker_timestamps = episode["timestamps"][1:]
-            marker_indices = causal_indices(marker_timestamps, state_t)
+            marker_indices = causal_indices(
+                marker_timestamps, state_t,
+                **({"protocol": self.spec.policy_time_config.sampling_protocol}
+                   if self.spec.policy_time_config is not None else {}))
             marker_valid_history = marker_indices >= 0
             marker_shape = episode["tactile_marker_displacement_px"].shape[1:]
             marker_rows = np.zeros(

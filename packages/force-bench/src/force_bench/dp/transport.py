@@ -37,10 +37,14 @@ class InferenceClient:
     def __init__(self, host="127.0.0.1", port=8765, timeout=120.0):
         self.sock = socket.create_connection((host, int(port)), timeout=timeout)
 
-    def predict(self, proprio, images, *, seed=None, return_details=False):
+    def predict(self, proprio, images, *, seed=None, return_details=False,
+                task_name=None):
         payload = {"proprio": np.asarray(proprio, dtype=np.float32)}
         payload.update({f"rgb_{name}": np.asarray(value, dtype=np.uint8)
                         for name, value in images.items()})
+        if task_name is not None:
+            payload["expected_task"] = np.frombuffer(
+                str(task_name).encode(), dtype=np.uint8)
         if seed is not None:
             payload["diagnostic_seed"] = np.asarray(int(seed), dtype=np.int64)
         if return_details:

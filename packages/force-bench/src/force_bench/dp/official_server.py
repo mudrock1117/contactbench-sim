@@ -13,7 +13,7 @@ def main(argv=None):
     p.add_argument("--device",default="cuda:0"); a=p.parse_args(argv)
     ws=workspace_from_yaml(a.config)
     payload=ws.load_checkpoint(path=a.checkpoint,map_location=a.device)
-    validate_checkpoint_contract(ws.cfg,payload)
+    checkpoint_state=validate_checkpoint_contract(ws.cfg,payload,workspace=ws)
     policy=(getattr(ws,"ema_model",None) or ws.model).to(a.device).eval()
     obs_steps=int(ws.cfg.n_obs_steps); action_steps=int(ws.cfg.n_action_steps)
     image_shape=tuple(ws.cfg.shape_meta.obs.wrist_rgb.shape)
@@ -21,7 +21,9 @@ def main(argv=None):
     action_dim=int(ws.cfg.shape_meta.action.shape[0])
     fingerprint=model_state_fingerprint(policy)
     print(json.dumps({"event":"ready","implementation":"real-stanford/diffusion_policy@5ba07ac",
-                      "host":a.host,"port":a.port,"n_action_steps":action_steps}),flush=True)
+                      "host":a.host,"port":a.port,"n_action_steps":action_steps,
+                      "inference_model":checkpoint_state["inference_model"],
+                      "legacy_contract":checkpoint_state["legacy_contract"]}),flush=True)
     with socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
         listener.bind((a.host,a.port)); listener.listen(1)
@@ -32,6 +34,12 @@ def main(argv=None):
                     try: request=receive_arrays(conn)
                     except ConnectionError: break
                     try:
+                        if "expected_task" in request:
+                            expected=bytes(request["expected_task"]).decode()
+                            actual=checkpoint_state["contract"].get("task_name")
+                            if expected!=actual:
+                                raise ValueError(
+                                    f"checkpoint task {actual!r} cannot serve {expected!r}")
                         raw_image=np.asarray(request["rgb_wrist"])
                         raw_agent=np.asarray(request["proprio"])
                         if raw_image.shape!=(obs_steps,*image_shape):

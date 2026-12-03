@@ -12,7 +12,7 @@ def main(argv=None):
     a=p.parse_args(argv)
     ws=workspace_from_yaml(a.config)
     payload=ws.load_checkpoint(path=a.checkpoint,map_location=a.device)
-    validate_checkpoint_contract(ws.cfg,payload)
+    checkpoint_state=validate_checkpoint_contract(ws.cfg,payload,workspace=ws)
     policy=(getattr(ws,"ema_model",None) or ws.model).to(a.device).eval()
     dataset=instantiate(ws.cfg.task.dataset,split=a.split)
     if not len(dataset):
@@ -32,6 +32,8 @@ def main(argv=None):
     print(json.dumps({"split":a.split,"shape":list(action.shape),
       "action_pred_shape":list(result["action_pred"].shape[1:]),
       "finite":bool(np.isfinite(action).all()),"min":float(action.min()),"max":float(action.max()),
-      "mae":float(np.abs(action-expert).mean()),"observation_offset":offset}))
+      "mae":float(np.abs(action-expert).mean()),"observation_offset":offset,
+      "inference_model":checkpoint_state["inference_model"],
+      "legacy_contract":checkpoint_state["legacy_contract"]}))
     return 0
 if __name__=="__main__": raise SystemExit(main())

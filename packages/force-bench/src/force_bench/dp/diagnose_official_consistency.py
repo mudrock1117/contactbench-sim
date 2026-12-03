@@ -33,7 +33,8 @@ def main(argv=None):
 
     workspace=workspace_from_yaml(args.config)
     payload=workspace.load_checkpoint(path=args.checkpoint,map_location=args.device)
-    validate_checkpoint_contract(workspace.cfg,payload)
+    checkpoint_state=validate_checkpoint_contract(
+        workspace.cfg,payload,workspace=workspace)
     policy=(getattr(workspace,"ema_model",None) or workspace.model).to(args.device).eval()
     dataset=instantiate(workspace.cfg.task.dataset,split=args.split)
     item=dataset[args.index]
@@ -52,7 +53,8 @@ def main(argv=None):
             local=predict_with_seed(policy,observation,seed)
             local_action=local["action"][0].cpu().numpy()
             remote=client.predict(
-                agent_np,{"wrist":image_uint8},seed=seed,return_details=True)
+                agent_np,{"wrist":image_uint8},seed=seed,return_details=True,
+                task_name=str(workspace.cfg.task_name))
             remote_action=remote["actions"]
             comparisons.append({
                 "seed":seed,
@@ -72,6 +74,7 @@ def main(argv=None):
                   "wrist_rgb_model_float":tensor_summary(image_float.numpy()),
                   "agent_pos":tensor_summary(agent_np)},
         "local_model":model_state_fingerprint(policy),
+        "checkpoint_state":checkpoint_state,
         "comparisons":comparisons}
     text=json.dumps(report,indent=2,allow_nan=False)
     if args.output:
