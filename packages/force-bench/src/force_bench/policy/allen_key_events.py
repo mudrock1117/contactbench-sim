@@ -41,7 +41,8 @@ def _first_stable(mask, frames):
 
 
 def detect_allen_key_events(rows, *, in_hand, contact_free_N,
-                            stop_speed_m_s, stop_duration_s, fps):
+                            head_top_z_m, stop_speed_m_s,
+                            stop_duration_s, fps):
     """Identify evaluator windows using only measured physical history.
 
     Three consecutive frames debounce contact events (50 ms at 60 Hz).  This
@@ -55,9 +56,8 @@ def detect_allen_key_events(rows, *, in_hand, contact_free_N,
     inserted=np.asarray([row.inserted for row in rows],bool)
     key_screw=np.asarray([row.key_screw_force_N for row in rows],float)
     clearance=np.asarray([
-        row.key_end_world[2] for row in rows],float)
-    # The caller subtracts the moving screw-head height when accepting the
-    # extraction event; here we only isolate the final never-reinserted tail.
+        row.key_end_world[2]-(float(head_top_z_m)+row.screw_head_rise_m)
+        for row in rows],float)
     bilateral=(pads[:,0]>0.5)&(pads[:,1]>0.5)
     stable_frames=max(3,int(round(0.05*float(fps))))
     grasp=_first_stable(bilateral,stable_frames)
@@ -76,8 +76,10 @@ def detect_allen_key_events(rows, *, in_hand, contact_free_N,
     if extract_tail is not None:
         # It is final only because no later inserted sample exists.  Height
         # and sustained no-contact are checked by the evaluator.
-        no_contact=key_screw[extract_tail:]<float(contact_free_N)
-        local=_first_stable(no_contact,stable_frames)
+        complete=(
+            (key_screw[extract_tail:]<float(contact_free_N))
+            &(clearance[extract_tail:]>0.010))
+        local=_first_stable(complete,stable_frames)
         if local is not None:
             final_extract=extract_tail+local
     still_frames=max(2,int(round(float(stop_duration_s)*float(fps))))
@@ -116,7 +118,8 @@ def detect_allen_key_events(rows, *, in_hand, contact_free_N,
             rows,final_extract,"measured" if final_extract is not None else
             ("incomplete" if last_inserted is not None else "not_measured"),
             consecutive_contact_free_frames=stable_frames,
-            note="height acceptance is evaluated against the moving screw head"),
+            minimum_clearance_mm=10.0,
+            note="sustained contact-free clearance above the moving screw head"),
         "tool_release":_event(
             rows,release,"measured" if release is not None else "not_measured",
             finger_width_threshold_m=0.078),
