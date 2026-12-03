@@ -2,6 +2,7 @@ from __future__ import annotations
 import argparse, json, numpy as np, torch
 from .official import validate_checkpoint_contract, workspace_from_yaml
 from .official_dataset import instantiate_evaluation_dataset
+from .official_contract import action_representation_from_contract
 
 def main(argv=None):
     p=argparse.ArgumentParser(description="Offline prediction with the configured official dataset")
@@ -35,6 +36,8 @@ def main(argv=None):
       "mae":float(np.abs(action-expert).mean()),"observation_offset":offset,
       "inference_model":checkpoint_state["inference_model"],
       "legacy_contract":checkpoint_state["legacy_contract"],
+      "action_representation":action_representation_from_contract(
+          ws.cfg.get("contactbench_contract",{})),
       "training_episode_id":ws.cfg.get(
           "contactbench_contract",{}).get("train_episode_id"),
       "evaluation_dataset_identity":dataset.dataset_identity}))
