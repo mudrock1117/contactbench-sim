@@ -134,6 +134,25 @@ def resolve_episode_splits(data_path, split_manifest=None, *, val_ratio=0.0,
     return result
 
 
+def instantiate_evaluation_dataset(dataset_config, split):
+    """Instantiate an evaluation split without mutating checkpoint train config.
+
+    A single-episode filter is part of the training identity.  It remains
+    active for train/in-sample evaluation, but must never be searched inside
+    validation or test.  Episode selection within those declared splits is a
+    separate evaluator concern.
+    """
+    from hydra.utils import instantiate
+
+    split="validation" if split=="val" else str(split)
+    if split not in _SPLITS:
+        raise ValueError(f"split must be one of {_SPLITS}")
+    overrides={"split":split}
+    if split!="train":
+        overrides["episode_id"]=None
+    return instantiate(dataset_config,**overrides)
+
+
 class ContactBenchOfficialDPDataset(BaseImageDataset):
     """Official DP tensors with episode-disjoint splits and fixed-anchor 10D EEF."""
 
