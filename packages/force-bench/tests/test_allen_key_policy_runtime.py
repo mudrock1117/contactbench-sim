@@ -150,8 +150,9 @@ def test_reset_clears_all_policy_history():
 
 def test_missing_strict_evidence_cannot_report_success():
     evaluator = AllenKeyPolicyEvaluator()
-    rig = SimpleNamespace(policy_physics=SimpleNamespace(
-        enabled=True, history=[]))
+    runtime = SimpleNamespace(enabled=True, history=[])
+    runtime.main_history = lambda: []
+    rig = SimpleNamespace(policy_physics=runtime)
     result = evaluator(None, rig, 0.0)
     assert result["strict_success"] is None
     assert result["success"] is None
