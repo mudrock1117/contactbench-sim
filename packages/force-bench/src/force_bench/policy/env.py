@@ -324,6 +324,10 @@ class ClosedLoopPolicyEnv:
         return self.task_physics.latest
 
     def step(self, action):
+        if self.config.action_type=="eef_absolute_10d":
+            raise RuntimeError(
+                "absolute EEF actions require replan()/step_next(); direct step() "
+                "would bypass fixed-chunk world-target conversion")
         if self.rig is None or self.done:
             raise RuntimeError("reset is required or the episode has ended")
         command_time = self.t
@@ -470,6 +474,7 @@ class ClosedLoopPolicyEnv:
             raise RuntimeError("task physics is disabled")
         if not runtime.can_probe():
             raise RuntimeError("post-policy probe preconditions are not met")
+        runtime.freeze_policy_end()
         frames = int(round(runtime.thresholds.probe_window_s * self.rig.fps))
         for name, torque in (
                 ("loosen_way", -runtime.thresholds.probe_torque_Nm),
