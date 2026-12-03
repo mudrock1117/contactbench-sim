@@ -10,6 +10,9 @@ from force_bench.robot.eef_action import _matrix_to_rotvec
 from .diagnostics import (
     ClosedLoopDiagnosticWriter, physical_snapshot, timed_prediction)
 from .transport import InferenceClient
+from .official_contract import (
+    ABSOLUTE_ACTION_REPRESENTATION, ACTION_REPRESENTATIONS,
+    RELATIVE_ACTION_REPRESENTATION)
 
 
 def _pose_error(target, actual):
@@ -50,6 +53,9 @@ def main(argv=None):
     p.add_argument("--post-policy-probe",action="store_true")
     p.add_argument("--geometry-qa",action="store_true")
     p.add_argument("--execution-horizon",type=int,default=8); p.add_argument("--max-steps",type=int,default=600)
+    p.add_argument(
+        "--action-representation",choices=ACTION_REPRESENTATIONS,
+        default=RELATIVE_ACTION_REPRESENTATION)
     p.add_argument("--policy-hz",type=float,choices=(12.0,),default=12.0,
                    help="must match official B1 training config")
     p.add_argument("--diagnostics-dir",
@@ -64,9 +70,12 @@ def main(argv=None):
     timing=PolicyTimeConfig(60,a.policy_hz,2,16)
     evaluator=(CardRetrievalPolicyEvaluator()
                if a.scene=="retrieve_card_from_deck" else None)
+    action_type=("eef_absolute_10d"
+                 if a.action_representation==ABSOLUTE_ACTION_REPRESENTATION
+                 else "eef_relative_10d")
     env=ClosedLoopPolicyEnv(a.scene,evaluator=evaluator,
         config=PolicyEnvConfig(control_hz=a.policy_hz,visual_mode="wrist",rgb_fps=a.policy_hz,
-        rgb_width=320,rgb_height=240,observation_horizon=2,action_type="eef_relative_10d",
+        rgb_width=320,rgb_height=240,observation_horizon=2,action_type=action_type,
         time_config=timing,max_steps=a.max_steps,
         enable_task_physics=(a.enable_task_physics or a.strict_qa),
         enable_strict_qa=a.strict_qa))
@@ -83,7 +92,8 @@ def main(argv=None):
             seed=(None if a.inference_seed is None
                   else a.inference_seed+replans)
             chunk,request_elapsed=timed_prediction(
-                client,agent,{"wrist":images},seed=seed,task_name=a.scene)
+                client,agent,{"wrist":images},seed=seed,task_name=a.scene,
+                action_representation=a.action_representation)
             if chunk.shape!=(8,10) or not np.isfinite(chunk).all():
                 raise ValueError(f"official predict_action must return [8,10], got {chunk.shape}")
             if writer is not None:
@@ -108,9 +118,17 @@ def main(argv=None):
                         "chunk_index":chunk_index,
                         "command_timestamp":info.get("command_timestamp"),
                         "effective_until":info.get("effective_until"),
+                        "action_representation":a.action_representation,
                         "raw_action_10d":action,
+                        "raw_predicted_action_10d":action,
+                        "predicted_target_tcp_world":diagnostics.get(
+                            "predicted_target_tcp_world",target),
                         "tcp_before_world":before,
                         "decoded_target_tcp_world":target,
+                        "applied_target_tcp_world":diagnostics.get(
+                            "requested_tcp_world"),
+                        "absolute_target_decode_error":diagnostics.get(
+                            "absolute_target_decode_error"),
                         "tcp_after_world":after,
                         "tracking":tracking,
                         "target_gripper_width_m":float(action[9]),
@@ -130,6 +148,7 @@ def main(argv=None):
             run_geometry_qa=a.geometry_qa)
         print(json.dumps({"steps":steps,"replans":replans,
                           "execution_horizon":a.execution_horizon,
+                          "action_representation":a.action_representation,
                           "evaluation":evaluation}),flush=True)
     finally:
         _close_resources(client,env)
