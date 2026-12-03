@@ -21,6 +21,7 @@ from force_bench.robot.actions import (EndEffectorActionAdapter, EndEffectorActi
                                        JointPositionActionAdapter)
 from force_bench.robot.eef_action import (
     decode_absolute_eef, encode_relative_eef, pose_xyzw_to_matrix,
+    _matrix_to_rotvec,
     relative_eef_history)
 from force_bench.robot.eef_control import RelativeEEF10DActionAdapter
 
