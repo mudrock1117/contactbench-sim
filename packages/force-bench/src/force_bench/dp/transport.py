@@ -38,13 +38,16 @@ class InferenceClient:
         self.sock = socket.create_connection((host, int(port)), timeout=timeout)
 
     def predict(self, proprio, images, *, seed=None, return_details=False,
-                task_name=None):
+                task_name=None, action_representation=None):
         payload = {"proprio": np.asarray(proprio, dtype=np.float32)}
         payload.update({f"rgb_{name}": np.asarray(value, dtype=np.uint8)
                         for name, value in images.items()})
         if task_name is not None:
             payload["expected_task"] = np.frombuffer(
                 str(task_name).encode(), dtype=np.uint8)
+        if action_representation is not None:
+            payload["expected_action_representation"] = np.frombuffer(
+                str(action_representation).encode(), dtype=np.uint8)
         if seed is not None:
             payload["diagnostic_seed"] = np.asarray(int(seed), dtype=np.int64)
         if return_details:
@@ -54,6 +57,15 @@ class InferenceClient:
         if "error" in response:
             raise RuntimeError(bytes(response["error"]).decode())
         actions = np.asarray(response["actions"], dtype=np.float32)
+        actual_representation = (
+            bytes(response["action_representation"]).decode()
+            if "action_representation" in response else None)
+        if (action_representation is not None
+                and actual_representation != str(action_representation)):
+            raise RuntimeError(
+                f"inference response action representation "
+                f"{actual_representation!r} != expected "
+                f"{str(action_representation)!r}")
         if not return_details:
             return actions
         result = dict(response)
