@@ -279,7 +279,24 @@ def test_real_e2_yaml_hydra_dataset_integration(tmp_path,monkeypatch):
     batch=next(iter(DataLoader(dataset,batch_size=1,shuffle=False)))
     assert tuple(batch["action"].shape)==(1,16,10)
     normalizer=dataset.get_normalizer()
-    assert all(key in normalizer for key in ("action","agent_pos","wrist_rgb"))
+    assert all(
+        key in normalizer.params_dict
+        for key in ("action","agent_pos","wrist_rgb"))
+    state=normalizer.state_dict()
+    assert len(state)>0
+    for name,value in state.items():
+        if torch.is_tensor(value):
+            assert torch.isfinite(value).all(),name
+    raw={
+        "action":sample["action"],
+        "agent_pos":sample["obs"]["agent_pos"],
+        "wrist_rgb":sample["obs"]["wrist_rgb"]}
+    normalized=normalizer.normalize(raw)
+    restored=normalizer.unnormalize(normalized)
+    for name in raw:
+        assert torch.isfinite(normalized[name]).all(),name
+        assert torch.isfinite(restored[name]).all(),name
+        torch.testing.assert_close(restored[name],raw[name])
 
     val_dataset=dataset.get_validation_dataset()
     assert val_dataset.episode_id_filter is None
