@@ -9,7 +9,8 @@ from pathlib import Path
 import numpy as np
 import torch
 from force_bench.data.timebase import causal_indices
-from force_bench.robot.eef_action import encode_relative_eef, relative_eef_history
+from force_bench.robot.eef_action import relative_eef_history
+from .official_contract import encode_eef_action
 from .diagnostics import action_error, predict_with_seed, tensor_summary
 from .official import validate_checkpoint_contract, workspace_from_yaml
 from .official_dataset import _pose_matrix, instantiate_evaluation_dataset
@@ -46,8 +47,9 @@ def _window(dataset,item,anchor_index):
     query=ticks[anchor_index:anchor_index+8]
     aidx=causal_indices(
         source_t,query,protocol=dataset.timing.sampling_protocol)
-    expert=np.stack([encode_relative_eef(
-        anchor,_pose_matrix(episode["action_tcp_target_world_xyzw"][i]),
+    expert=np.stack([encode_eef_action(
+        dataset.action_representation,anchor,
+        _pose_matrix(episode["action_tcp_target_world_xyzw"][i]),
         episode["action_gripper_width_m"][i]) for i in aidx]).astype(np.float32)
     camera=item["cameras"][dataset.camera]
     aligned=dataset.base._causal_images(camera,state_t)
@@ -144,6 +146,7 @@ def main(argv=None):
                 item["episode"].metadata["episode_id"]),
             "evaluation_dataset_identity":dataset.dataset_identity,
             "sampling_protocol":dataset.timing.sampling_protocol,
+            "action_representation":dataset.action_representation,
             "aggregate":{"translation_mm":aggregate("translation_mm"),
                          "rotation_deg":aggregate("rotation_deg"),
                          "gripper_mm":aggregate("gripper_mm")},
