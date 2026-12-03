@@ -35,6 +35,7 @@ def _short_runtime(*, drive_torque=0.0):
         key_flat_cos=1.0,
         key_lowest_z_m=0.0,
         robot_max_link_speed_m_s=0.0,
+        finger_dof_m=(0.04, 0.04),
     )
     thresholds = SimpleNamespace(
         turn_min_deg=30.0,
@@ -46,10 +47,11 @@ def _short_runtime(*, drive_torque=0.0):
         flats_error_deg=10.0,
         radial_error_m=0.002,
         contact_free_N=0.01,
+        stop_speed_m_s=0.005,
         stop_duration_s=0.4,
         retreat_min_m=0.03,
     )
-    return SimpleNamespace(
+    runtime = SimpleNamespace(
         history=[row], thresholds=thresholds, in_hand=True,
         key_weight_N=0.0268, _probe_complete=False, _probe_windows=[],
         head_top_z_m=0.096, screw_xy=np.array([0.0, 0.0]),
@@ -57,7 +59,17 @@ def _short_runtime(*, drive_torque=0.0):
         geometry=SimpleNamespace(table_z_m=0.0),
         _release_tcp=None, _release_timestamp=None, _still_since=None,
         _geometry_report=None, events=[],
+        rig=SimpleNamespace(
+            fps=60.0, gel_sensors={},
+            model=SimpleNamespace(body_label=[])),
+        body_q_history=[np.zeros((0, 7), dtype=float)],
+        policy_end_history_index=1,
+        policy_end_timestamp=row.timestamp,
+        policy_end_state=row,
     )
+    runtime.main_history = lambda: list(
+        runtime.history[:runtime.policy_end_history_index])
+    return runtime
 
 
 def test_short_replay_unmeasured_metrics_are_null_and_strict_json():
