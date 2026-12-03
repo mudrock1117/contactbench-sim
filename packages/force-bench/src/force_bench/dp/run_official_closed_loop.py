@@ -20,6 +20,13 @@ def _pose_error(target, actual):
             _matrix_to_rotvec(actual[:3,:3].T@target[:3,:3])))}
 
 
+def validate_execution_horizon(value):
+    value=int(value)
+    if value not in (1,2,4,8):
+        raise ValueError("execution horizon must be one of 1, 2, 4, 8")
+    return value
+
+
 def _diagnostic_writer(path):
     return None if path is None else ClosedLoopDiagnosticWriter(path)
 
@@ -50,8 +57,10 @@ def main(argv=None):
     p.add_argument("--inference-seed",type=int,
                    help="optional per-replan deterministic diagnostic seed")
     a=p.parse_args(argv)
-    if a.execution_horizon != 8:
-        p.error("official B1 n_action_steps is 8; execution-horizon must be 8")
+    try:
+        a.execution_horizon=validate_execution_horizon(a.execution_horizon)
+    except ValueError as error:
+        p.error(str(error))
     timing=PolicyTimeConfig(60,a.policy_hz,2,16)
     evaluator=(CardRetrievalPolicyEvaluator()
                if a.scene=="retrieve_card_from_deck" else None)
@@ -74,7 +83,7 @@ def main(argv=None):
             seed=(None if a.inference_seed is None
                   else a.inference_seed+replans)
             chunk,request_elapsed=timed_prediction(
-                client,agent,{"wrist":images},seed=seed)
+                client,agent,{"wrist":images},seed=seed,task_name=a.scene)
             if chunk.shape!=(8,10) or not np.isfinite(chunk).all():
                 raise ValueError(f"official predict_action must return [8,10], got {chunk.shape}")
             if writer is not None:
@@ -95,6 +104,7 @@ def main(argv=None):
                               _pose_error(np.asarray(target),after))
                     writer.action({
                         "step":steps,"replan":replans,
+                        "execution_horizon":a.execution_horizon,
                         "chunk_index":chunk_index,
                         "command_timestamp":info.get("command_timestamp"),
                         "effective_until":info.get("effective_until"),
@@ -119,6 +129,7 @@ def main(argv=None):
             run_post_policy_probe=a.post_policy_probe,
             run_geometry_qa=a.geometry_qa)
         print(json.dumps({"steps":steps,"replans":replans,
+                          "execution_horizon":a.execution_horizon,
                           "evaluation":evaluation}),flush=True)
     finally:
         _close_resources(client,env)

@@ -36,7 +36,8 @@ def _window(dataset,item,anchor_index):
     history_indices=np.asarray([max(0,anchor_index-1),anchor_index])
     state_t=ticks[history_indices]
     source_t=episode["timestamps"][:-1]
-    hidx=causal_indices(source_t,state_t)
+    hidx=causal_indices(
+        source_t,state_t,protocol=dataset.timing.sampling_protocol)
     current_idx=int(hidx[-1])
     anchor=_pose_matrix(
         episode["action_anchor_tcp_pose_world_xyzw"][current_idx])
@@ -45,7 +46,8 @@ def _window(dataset,item,anchor_index):
     widths=np.asarray(episode["action_anchor_gripper_width_m"])[hidx]
     agent=relative_eef_history(poses,widths,anchor).astype(np.float32)
     query=ticks[anchor_index:anchor_index+8]
-    aidx=causal_indices(source_t,query)
+    aidx=causal_indices(
+        source_t,query,protocol=dataset.timing.sampling_protocol)
     expert=np.stack([encode_relative_eef(
         anchor,_pose_matrix(episode["action_tcp_target_world_xyzw"][i]),
         episode["action_gripper_width_m"][i]) for i in aidx]).astype(np.float32)
@@ -78,7 +80,8 @@ def main(argv=None):
 
     workspace=workspace_from_yaml(args.config)
     payload=workspace.load_checkpoint(path=args.checkpoint,map_location=args.device)
-    validate_checkpoint_contract(workspace.cfg,payload)
+    checkpoint_state=validate_checkpoint_contract(
+        workspace.cfg,payload,workspace=workspace)
     policy=(getattr(workspace,"ema_model",None) or workspace.model).to(args.device).eval()
     dataset=instantiate(workspace.cfg.task.dataset,split=args.split)
     _,item=_select_episode(dataset,args.episode)
@@ -117,6 +120,7 @@ def main(argv=None):
             "seed":args.seed+window_number,
             "rgb":tensor_summary(sample["rgb"]),
             "agent_pos":tensor_summary(sample["agent"]),
+            "expert_actions":tensor_summary(sample["expert"]),
             "rgb_timestamps":sample["rgb_times"].tolist(),
             "summary":errors["summary"],"per_action":per_action})
 
@@ -132,7 +136,10 @@ def main(argv=None):
     output=Path(args.output_dir); output.mkdir(parents=True,exist_ok=True)
     report={"mode":"teacher_forced_recorded_expert_history",
             "closed_loop":False,"episode":str(item["episode"].metadata["episode_id"]),
+            "episode_path":str(item["episode"].path),
             "split":args.split,"window_count":len(windows),
+            "checkpoint_state":checkpoint_state,
+            "sampling_protocol":dataset.timing.sampling_protocol,
             "aggregate":{"translation_mm":aggregate("translation_mm"),
                          "rotation_deg":aggregate("rotation_deg"),
                          "gripper_mm":aggregate("gripper_mm")},
