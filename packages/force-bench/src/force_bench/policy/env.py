@@ -494,6 +494,8 @@ class ClosedLoopPolicyEnv:
             bool(run_post_policy_probe) or self.config.enable_strict_qa)
         run_geometry_qa = (
             bool(run_geometry_qa) or self.config.enable_strict_qa)
+        if self.task_physics is not None:
+            self.task_physics.freeze_policy_end()
         if run_post_policy_probe:
             self.run_post_policy_probe()
         if run_geometry_qa:
