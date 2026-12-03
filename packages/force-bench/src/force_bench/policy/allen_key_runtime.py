@@ -360,10 +360,11 @@ class AllenKeyPolicyRuntime:
         self.history.append(snapshot)
         self.body_q_history.append(body_q.copy())
         if getattr(self.rig, "gel_sensors", {}):
-            last=getattr(self.rig, "last_forces", {})
+            solver_forces=getattr(
+                self.rig,"_policy_gel_solver_forces",{})
             self.gel_solver_force_history.append({
-                "gel_left":float(last.get("gel_left", np.nan)),
-                "gel_right":float(last.get("gel_right", np.nan))})
+                "gel_left":float(solver_forces.get("gel_left",np.nan)),
+                "gel_right":float(solver_forces.get("gel_right",np.nan))})
         else:
             self.gel_solver_force_history.append(None)
         self.body_qd_history.append(body_qd.copy())
