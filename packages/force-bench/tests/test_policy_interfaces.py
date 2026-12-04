@@ -1,6 +1,7 @@
 """CPU-only contracts for learning windows, action adapters, and policy env semantics."""
 import hashlib
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -165,7 +166,10 @@ def _action_rig(fail=False):
         model=SimpleNamespace(body_label=["fr3/fr3_link7"],
                               joint_limit_lower=Array(np.full(9, -2.0)),
                               joint_limit_upper=Array(np.full(9, 2.0))),
-        ik=FakeIK(fail), s0=SimpleNamespace(body_q=Array(body)),
+        ik=FakeIK(fail),
+        s0=SimpleNamespace(
+            body_q=Array(body),
+            joint_q=Array(np.r_[np.zeros(7), 0.02, 0.02])),
         control=SimpleNamespace(joint_target_q=Array(np.zeros(9))))
 
 
@@ -179,6 +183,48 @@ def test_eef_adapter_clips_actions_and_converts_absolute_gripper_width():
     np.testing.assert_allclose(result.target_tcp[:3, 3], [0.01, 0, 0])
     np.testing.assert_allclose(result.joint_target[:7], 0.02)
     np.testing.assert_allclose(result.joint_target[7:9], 0.03)
+    diagnostics = result.diagnostics
+    assert diagnostics["requested_gripper_width_m"] == pytest.approx(0.06)
+    assert diagnostics["commanded_gripper_width_m"] == pytest.approx(0.06)
+    assert diagnostics["measured_gripper_width_valid"] is True
+    assert diagnostics["measured_gripper_width_status"] == "measured"
+    assert diagnostics["measured_gripper_width_m"] == pytest.approx(0.04)
+    assert diagnostics["gripper_tracking_error_m"] == pytest.approx(-0.02)
+
+
+def test_eef_diagnostics_missing_joint_measurement_is_nonfatal(capsys):
+    import json
+    from force_bench.policy.replay_allen_key import _print_step
+
+    rig = _action_rig()
+    del rig.s0.joint_q
+    result = EndEffectorActionAdapter(rig).apply(
+        [0, 0, 0, 0, 0, 0, 0.05], control_dt=1 / 12)
+    assert result.success
+    assert result.diagnostics["commanded_gripper_width_m"] == pytest.approx(0.05)
+    assert result.diagnostics["measured_gripper_width_m"] is None
+    assert result.diagnostics["measured_gripper_width_valid"] is False
+    assert result.diagnostics["measured_gripper_width_status"] == "missing_joint_q"
+    assert result.diagnostics["gripper_tracking_error_m"] is None
+    _print_step(0, {"action_success": True, "action_clipped": False,
+                    "command_timestamp": 0.0, "effective_until": 1 / 12,
+                    "action_diagnostics": result.diagnostics})
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["diagnostics"]["measured_gripper_width_m"] is None
+
+
+@pytest.mark.parametrize("joint_q", [
+    np.zeros(8),
+    np.r_[np.zeros(7), np.nan, 0.02],
+])
+def test_eef_invalid_measured_joint_state_fails_before_command_write(joint_q):
+    rig = _action_rig()
+    rig.s0.joint_q = Array(joint_q)
+    before = rig.control.joint_target_q.numpy()
+    with pytest.raises(ValueError, match="measured"):
+        EndEffectorActionAdapter(rig).apply(
+            [0, 0, 0, 0, 0, 0, 0.05], control_dt=1 / 12)
+    np.testing.assert_array_equal(rig.control.joint_target_q.numpy(), before)
 
 
 def test_eef_ik_failure_does_not_mutate_robot_command():
@@ -295,3 +341,211 @@ def test_policy_env_repeated_reset_clears_time_history_and_action_chunk():
     assert first["timestamp"] == second["timestamp"] == 0
     assert len(second["history"]) == 2
     assert env.chunk_executor.remaining == 0
+
+
+def _rgb_stage_named(root, name, timestamps, *, shape=(3, 4, 3), offset=0):
+    stage = root / f".rgb-{name}-stage"
+    images = stage / "images"
+    images.mkdir(parents=True)
+    for index in range(len(timestamps)):
+        iio.imwrite(
+            images / f"{index:06d}.png",
+            np.full(shape, offset + index + 1, np.uint8))
+    np.save(stage / "timestamps.npy", np.asarray(timestamps, np.float64))
+    camera = {
+        "name": name, "mount": "fixed_world", "frame": "world",
+        "position": [1, 0, 1], "target": [0, 0, 0], "fov_deg": 40,
+        "width": shape[1], "height": shape[0], "image_format": "png",
+        "color_space": "RGB", "dtype": "uint8"}
+    atomic_json(stage / "camera.json", camera)
+    files = [
+        stage / "timestamps.npy", stage / "camera.json",
+        *sorted(images.glob("*.png"))]
+    atomic_json(stage / "manifest.json", {"files_sha256": {
+        path.relative_to(stage).as_posix():
+            hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in files}})
+    return stage
+
+
+def _tactile_rgb_stage(root, timestamps, *, shape=(5, 2, 3)):
+    stage = root / ".tactile-rgb-stage"
+    for pad_index, pad in enumerate(("gel_left", "gel_right")):
+        directory = stage / pad
+        images = directory / "images"
+        images.mkdir(parents=True)
+        for index in range(len(timestamps)):
+            iio.imwrite(
+                images / f"{index:06d}.png",
+                np.full(shape, 50 * (pad_index + 1) + index, np.uint8))
+        np.save(
+            directory / "timestamps.npy",
+            np.asarray(timestamps, np.float64))
+        files = [
+            directory / "timestamps.npy", *sorted(images.glob("*.png"))]
+        atomic_json(directory / "manifest.json", {"files_sha256": {
+            path.relative_to(directory).as_posix():
+                hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in files}})
+    return stage
+
+
+def _multimodal_episode(root, name="multimodal"):
+    metadata = _metadata("card", 25)
+    metadata["rgb"] = {
+        "camera_names": ["fixed", "wrist"],
+        "camera_type": "mixed"}
+    metadata["tactile_rgb"] = {
+        "enabled": True, "fps": 24.0,
+        "timebase": "simulation_seconds",
+        "sensor_id": "GelSightMini",
+        "pad_order": ["gel_left", "gel_right"],
+        "native_shape": [5, 2, 3]}
+    initial_tactile = np.zeros((2, 2, 2), np.float32)
+    writer = EpisodeWriter(
+        root, metadata, np.arange(25), episode_id=name,
+        tactile=initial_tactile, tactile_valid=np.zeros(2, bool))
+    for index in range(12):
+        marker = np.full((2, 3, 2), index + 10, np.float32)
+        marker_valid = np.array(
+            [index % 2 == 0, index >= 1], dtype=np.float32)
+        writer.append(
+            np.full(9, index), np.arange(25) + index + 1,
+            timestamp=(index + 1) / 60,
+            tactile=np.full((2, 2, 2), index + 1, np.float32),
+            tactile_valid=np.array([True, index > 0]),
+            extra={
+                "tactile_marker_displacement_px": marker,
+                "tactile_marker_valid": marker_valid,
+            })
+    visual_timestamps = [index / 60 for index in range(0, 13, 2)]
+    tactile_timestamps = [index / 60 for index in range(2, 13, 2)]
+    return writer.finish(attachments={
+        "rgb/fixed": _rgb_stage_named(
+            root, "fixed", visual_timestamps, offset=0),
+        "rgb/wrist": _rgb_stage_named(
+            root, "wrist", visual_timestamps, offset=20),
+        "rgb/tactile": _tactile_rgb_stage(
+            root, tactile_timestamps),
+    })
+
+
+def test_multimodal_dataset_causal_placeholders_and_distinct_image_shapes(
+        tmp_path):
+    path = _multimodal_episode(tmp_path)
+    spec = WindowSpec(
+        observation_horizon=1, action_horizon=2,
+        camera_name=("fixed", "wrist"), include_tactile=True,
+        include_tactile_rgb=True, include_tactile_markers=True)
+    dataset = EpisodeWindowDataset([path], spec)
+    initial = dataset[0]
+
+    assert set(initial["cameras"]) == {"fixed", "wrist"}
+    assert initial["rgb"]["fixed"].shape == (1, 3, 3, 4)
+    assert initial["tactile"].shape == (1, 2, 2, 2)
+    assert initial["tactile_rgb"]["gel_left"].shape == (1, 3, 5, 2)
+    for pad in ("gel_left", "gel_right"):
+        assert not initial["tactile_rgb_valid"][pad][0]
+        assert initial["tactile_rgb_indices"][pad][0] == -1
+        assert np.isnan(initial["tactile_rgb_timestamp"][pad][0])
+        assert np.isnan(initial["tactile_rgb_age_s"][pad][0])
+        assert not initial["tactile_rgb"][pad].any()
+    assert initial["tactile_marker_indices"][0] == -1
+    assert np.isnan(initial["tactile_marker_timestamp"][0])
+    assert not initial["tactile_marker_valid"].any()
+    assert not initial["tactile_marker_displacement_px"].any()
+
+    later = dataset[2]
+    assert later["tactile_rgb_indices"]["gel_left"][0] == 0
+    assert later["tactile_rgb"]["gel_left"][0, 0, 0, 0] == 50
+    # Marker row 1 was sampled after action 1 at timestamps[2].
+    assert later["tactile_marker_indices"][0] == 1
+    np.testing.assert_array_equal(
+        later["tactile_marker_displacement_px"][0],
+        np.full((2, 3, 2), 11, np.float32))
+    assert later["tactile_marker_valid"].dtype == np.bool_
+    assert dataset.schema["tactile"]["units"] == "Pa"
+    assert dataset.schema["tactile_marker_displacement_px"]["units"] == "px"
+
+
+def test_multimodal_policy_time_resampling_remains_causal(tmp_path):
+    from force_bench.data.timebase import PolicyTimeConfig
+
+    path = _multimodal_episode(tmp_path)
+    timing = PolicyTimeConfig(
+        physics_hz=60, policy_hz=24,
+        observation_horizon=1, action_horizon=2)
+    dataset = EpisodeWindowDataset(
+        [path], WindowSpec(
+            observation_horizon=1, action_horizon=2,
+            camera_name=None, policy_time_config=timing,
+            include_tactile_rgb=True, include_tactile_markers=True))
+    initial = dataset[0]
+    assert initial["timestamp"][0] == 0
+    assert initial["tactile_rgb_indices"]["gel_left"][0] == -1
+    assert initial["tactile_marker_indices"][0] == -1
+    second = dataset[1]
+    assert second["timestamp"][0] == pytest.approx(1 / 24)
+    assert second["tactile_rgb_timestamp"]["gel_left"][0] == pytest.approx(2 / 60)
+    assert second["tactile_rgb_age_s"]["gel_left"][0] >= 0
+    assert second["tactile_marker_timestamp"][0] == pytest.approx(2 / 60)
+    assert second["tactile_marker_timestamp"][0] <= second["timestamp"][0]
+
+
+def test_tactile_rgb_hwc_layout_is_lazy_and_preserves_uint8(tmp_path):
+    path = _multimodal_episode(tmp_path)
+    dataset = EpisodeWindowDataset(
+        [path], WindowSpec(
+            observation_horizon=1, action_horizon=1,
+            camera_name=None, rgb_channels_first=False,
+            include_tactile_rgb=True))
+    initial = dataset[0]
+    assert initial["tactile_rgb"]["gel_left"].shape == (1, 5, 2, 3)
+    assert initial["tactile_rgb"]["gel_left"].dtype == np.uint8
+    assert not initial["tactile_rgb"]["gel_left"].any()
+    later = dataset[2]
+    assert later["tactile_rgb"]["gel_right"][0, 0, 0, 0] == 100
+
+
+def test_requested_multimodal_streams_fail_clearly_when_missing(tmp_path):
+    path = _episode(tmp_path)
+    with pytest.raises(ValueError, match="requested tactile RGB is missing"):
+        EpisodeWindowDataset(
+            [path], WindowSpec(include_tactile_rgb=True))
+    with pytest.raises(ValueError, match="requested tactile markers are missing"):
+        EpisodeWindowDataset(
+            [path], WindowSpec(include_tactile_markers=True))
+
+
+def test_no_camera_mode_and_legacy_window_spec_positions_remain_compatible(
+        tmp_path):
+    path = _episode(tmp_path)
+    # The two new switches are appended after all legacy positional fields.
+    legacy = WindowSpec(2, 2, None, "previous", False, False, True, None)
+    sample = EpisodeWindowDataset([path], legacy)[0]
+    assert "rgb" not in sample
+    assert sample["proprio"].shape == (2, 18)
+    assert sample["actions"].shape == (2, 9)
+
+
+def test_multimodal_numpy_and_torch_conversion_preserves_window_bounds(
+        tmp_path, monkeypatch):
+    path = _multimodal_episode(tmp_path)
+    spec = WindowSpec(
+        observation_horizon=2, action_horizon=3,
+        camera_name=None, include_tactile_rgb=True,
+        include_tactile_markers=True)
+    numpy_dataset = EpisodeWindowDataset([path], spec)
+    last = numpy_dataset[len(numpy_dataset) - 1]
+    assert last["proprio"].shape == (2, 18)
+    assert last["actions"].shape == (3, 9)
+    assert last["action_end_timestamps"][-1] <= load_episode(path)["timestamps"][-1]
+
+    fake_torch = SimpleNamespace(
+        from_numpy=lambda value: ("tensor", value.shape, value.dtype))
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    torch_sample = EpisodeWindowDataset(
+        [path], spec, as_torch=True)[0]
+    assert torch_sample["proprio"][0] == "tensor"
+    assert torch_sample["actions"][0] == "tensor"
+    assert torch_sample["tactile_rgb"]["gel_left"][0] == "tensor"

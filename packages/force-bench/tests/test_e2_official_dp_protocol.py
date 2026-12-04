@@ -1,0 +1,369 @@
+import json
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from force_bench.data.dataset import EpisodeWindowDataset, WindowSpec
+from force_bench.data.episode import EpisodeWriter
+from force_bench.data.timebase import (
+    CAUSAL_PROTOCOL, CAUSAL_PROTOCOL_LEGACY, PolicyTimeConfig,
+    causal_indices)
+from force_bench.dp.official_contract import official_action_query_times
+from force_bench.dp.run_official_closed_loop import validate_execution_horizon
+
+
+def test_tolerant_causal_sampling_recovers_ideal_60_to_12_grid():
+    source=np.asarray([sum([1/60]*index) for index in range(601)])
+    query=np.arange(120,dtype=float)/12
+    indices=causal_indices(source[:-1],query,protocol=CAUSAL_PROTOCOL)
+    np.testing.assert_array_equal(indices,np.arange(120)*5)
+
+
+def test_tolerant_causal_sampling_recovers_24_to_12_images():
+    source=np.asarray([sum([1/24]*index) for index in range(241)])
+    query=np.arange(120,dtype=float)/12
+    indices=causal_indices(source,query,protocol=CAUSAL_PROTOCOL)
+    np.testing.assert_array_equal(indices,np.arange(120)*2)
+
+
+def test_tolerance_never_accepts_a_real_future_sample():
+    source=np.array([0.0,1/60,2/60])
+    query=np.array([1/60-1e-5])
+    assert causal_indices(source,query,protocol=CAUSAL_PROTOCOL)[0]==0
+    # Legacy remains explicitly available for old checkpoints.
+    accumulated=np.asarray([sum([1/60]*index) for index in range(7)])
+    strict=causal_indices(
+        accumulated,np.array([1/12]),protocol=CAUSAL_PROTOCOL_LEGACY)
+    assert strict[0] in (4,5)
+
+
+def _initial_episode(root):
+    metadata={
+        "task":"test","seed":0,"source":"test","action_dim":9,
+        "observation_fields":[
+            {"name":"q","start":0,"stop":9,"privileged":False},
+            {"name":"qd","start":9,"stop":18,"privileged":False}]}
+    writer=EpisodeWriter(root,metadata,np.zeros(18,dtype=np.float32))
+    for index in range(30):
+        writer.append(np.full(9,index,np.float32),
+                      np.full(18,index+1,np.float32),
+                      timestamp=(index+1)/60)
+    return writer.finish()
+
+
+def test_policy_dataset_includes_action_zero_with_real_t0_left_padding(tmp_path):
+    path=_initial_episode(tmp_path)
+    timing=PolicyTimeConfig(60,12,2,4,sampling_protocol=CAUSAL_PROTOCOL)
+    dataset=EpisodeWindowDataset(
+        [path],WindowSpec(2,4,None,policy_time_config=timing))
+    sample=dataset[0]
+    np.testing.assert_array_equal(sample["timestamp"],[0.0,0.0])
+    np.testing.assert_array_equal(sample["proprio"][0],sample["proprio"][1])
+    assert sample["action_start_timestamps"][0]==0.0
+    np.testing.assert_array_equal(sample["actions"][:,0],[0,5,10,15])
+
+
+def test_official_history_slot_and_executable_slice_contract():
+    query=official_action_query_times(0.0,policy_hz=12,horizon=16,n_obs_steps=2)
+    assert query[0]==pytest.approx(-1/12)
+    assert query[1]==pytest.approx(0.0)
+    # Dataset v2 repeats action 0 only for unavailable historical slot 0;
+    # upstream predict_action still exposes action_pred[1:9].
+    prediction=np.arange(160).reshape(16,10)
+    np.testing.assert_array_equal(prediction[1:9],prediction[1:1+8])
+
+
+@pytest.mark.parametrize("value",[1,2,4,8])
+def test_execution_horizon_ablation_values(value):
+    assert validate_execution_horizon(value)==value
+
+
+@pytest.mark.parametrize("value",[0,3,9,16])
+def test_execution_horizon_rejects_non_protocol_values(value):
+    with pytest.raises(ValueError):
+        validate_execution_horizon(value)
+
+
+def test_final_checkpoint_uses_actual_last_global_step(tmp_path):
+    from force_bench.dp.official_train import _save_final_checkpoint
+    class Workspace:
+        global_step=5008
+        epoch=501
+        model=ema_model=optimizer=lr_scheduler=object()
+        def save_checkpoint(self,tag,use_thread):
+            path=tmp_path/f"{tag}.ckpt"
+            path.write_bytes(b"checkpoint")
+            return path
+    state=_save_final_checkpoint(Workspace())
+    assert state["global_step"]==5008 and state["epoch"]==501
+    assert state["kind"]=="final"
+    sidecar=next(tmp_path.glob("final-step-*.contactbench.json"))
+    assert json.loads(sidecar.read_text())["global_step"]==5008
+
+
+def test_single_episode_config_is_explicitly_in_sample():
+    from pathlib import Path
+    import yaml
+    root=Path(__file__).resolve().parents[3]
+    cfg=yaml.safe_load((root/"packages/force-bench/config/dp/"
+                        "official_allen_key_single_episode_v2.yaml").read_text())
+    assert cfg["task"]["dataset"]["episode_id"].startswith("${oc.env:")
+    assert cfg["contactbench_contract"]["sampling_protocol"]==CAUSAL_PROTOCOL
+    assert "in_sample" in cfg["contactbench_contract"]["evaluation_semantics"]
+
+
+def _checkpoint_cfg(task="tighten_screw_with_allen_key_from_table"):
+    from omegaconf import OmegaConf
+    return OmegaConf.create({
+        "horizon":16,"n_obs_steps":2,"n_action_steps":8,
+        "shape_meta":{"action":{"shape":[10]},
+                      "obs":{"wrist_rgb":{"shape":[3,240,320],"type":"rgb"},
+                             "agent_pos":{"shape":[10],"type":"low_dim"}}},
+        "training":{"use_ema":True},
+        "contactbench_contract":{
+            "task_name":task,"policy_hz":12,"camera":"wrist",
+            "action_dim":10,"sampling_protocol":CAUSAL_PROTOCOL,
+            "initial_history":"repeat_real_t0_observation_and_repeat_action0_history_slot",
+            "action_semantics":"fixed_chunk_anchor_relative_eef_xyz_rot6d_absolute_gripper_width_m"}})
+
+
+def test_checkpoint_requires_restored_ema_and_task_identity():
+    torch=pytest.importorskip("torch")
+    from force_bench.dp.official import validate_checkpoint_contract
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("normalizer_scale",torch.ones(10))
+    cfg=_checkpoint_cfg(); model=Model()
+    payload={"cfg":cfg,"state_dicts":{"ema_model":model.state_dict()}}
+    state=validate_checkpoint_contract(
+        cfg,payload,workspace=SimpleNamespace(ema_model=model))
+    assert state["inference_model"]=="ema_model"
+    with pytest.raises(ValueError,match="requires ema_model"):
+        validate_checkpoint_contract(
+            cfg,{"cfg":cfg,"state_dicts":{"model":model.state_dict()}})
+    other=_checkpoint_cfg("retrieve_card_from_deck")
+    with pytest.raises(ValueError,match="contract"):
+        validate_checkpoint_contract(other,payload)
+
+
+def test_legacy_dataset_keeps_pre_e2_first_window(tmp_path):
+    path=_initial_episode(tmp_path)
+    timing=PolicyTimeConfig(
+        60,12,2,4,sampling_protocol=CAUSAL_PROTOCOL_LEGACY)
+    dataset=EpisodeWindowDataset(
+        [path],WindowSpec(2,4,None,policy_time_config=timing))
+    sample=dataset[0]
+    np.testing.assert_allclose(sample["timestamp"],[0.0,1/12])
+    assert sample["action_start_timestamps"][0]==pytest.approx(1/12)
+
+
+def test_exact_global_step_plan_uses_complete_epochs():
+    from force_bench.dp.official_train import _epochs_for_exact_target
+    assert _epochs_for_exact_target(
+        target_global_step=1000,batches_per_epoch=200)==5
+    with pytest.raises(ValueError,match="not divisible"):
+        _epochs_for_exact_target(
+            target_global_step=1000,batches_per_epoch=201)
+
+
+def test_single_episode_config_does_not_confuse_per_epoch_and_global_steps():
+    from pathlib import Path
+    import yaml
+    root=Path(__file__).resolve().parents[3]
+    cfg=yaml.safe_load((root/"packages/force-bench/config/dp/"
+                        "official_allen_key_single_episode_v2.yaml").read_text())
+    assert cfg["training"]["num_epochs"]==1
+    assert cfg["training"]["max_train_steps"] is None
+
+
+def _official_episode(root, episode_id, seed):
+    import hashlib
+    import imageio.v3 as iio
+    from pathlib import Path
+
+    rgb_dir=Path(root)/f".{episode_id}-rgb"
+    images=rgb_dir/"images"
+    images.mkdir(parents=True)
+    iio.imwrite(images/"000000.png",np.zeros((240,320,3),dtype=np.uint8))
+    np.save(rgb_dir/"timestamps.npy",np.asarray([0.0],dtype=np.float64))
+    np.save(rgb_dir/"poses.npy",
+            np.asarray([[0,0,0,0,0,0,1]],dtype=np.float64))
+    camera={
+        "name":"wrist","mount":"wrist_link","color_space":"RGB",
+        "dtype":"uint8","width":320,"height":240,"fov_deg":72.0}
+    (rgb_dir/"camera.json").write_text(json.dumps(camera))
+    hashed=[
+        rgb_dir/"timestamps.npy",rgb_dir/"poses.npy",rgb_dir/"camera.json",
+        images/"000000.png"]
+    manifest={"files_sha256":{
+        str(path.relative_to(rgb_dir)).replace("\\\\","/"):
+        hashlib.sha256(path.read_bytes()).hexdigest() for path in hashed}}
+    (rgb_dir/"manifest.json").write_text(json.dumps(manifest))
+
+    metadata={
+        "task":"tighten_screw_with_allen_key_from_table","seed":seed,
+        "source":"test","action_dim":9,
+        "observation_fields":[
+            {"name":"q","start":0,"stop":9,"privileged":False},
+            {"name":"qd","start":9,"stop":18,"privileged":False}],
+        "rgb":{"camera_names":["wrist"]}}
+    writer=EpisodeWriter(
+        root,metadata,np.zeros(18,dtype=np.float32),episode_id=episode_id)
+    pose=np.asarray([0,0,0,0,0,0,1],dtype=np.float32)
+    for index in range(100):
+        target=pose.copy()
+        target[0]=index*1e-5
+        writer.append(
+            np.zeros(9,dtype=np.float32),
+            np.full(18,index+1,dtype=np.float32),
+            timestamp=(index+1)/60,
+            extra={
+                "action_anchor_tcp_pose_world_xyzw":pose,
+                "action_tcp_target_world_xyzw":target,
+                "action_anchor_gripper_width_m":np.float32(0.04),
+                "action_gripper_width_m":np.float32(0.04),
+                "action_target_velocity":np.zeros(9,dtype=np.float32),
+                "action_feedforward":np.zeros(9,dtype=np.float32)})
+    return writer.finish(
+        outcome={"status":"success","success":True,"source":"test"},
+        attachments={"rgb/wrist":rgb_dir})
+
+
+def _official_manifest(path, train_episode, validation_episode, *,
+                       other_train=None, test_episode=None):
+    def entry(episode):
+        metadata=json.loads((episode/"metadata.json").read_text())
+        return {"path":episode.name,
+                "episode_id":metadata["episode_id"],
+                "seed":metadata["seed"]}
+    train=[entry(train_episode)]
+    if other_train is not None:
+        train.append(entry(other_train))
+    manifest={
+        "version":1,"task":"tighten_screw_with_allen_key_from_table",
+        "splits":{
+            "train":train,
+            "validation":[entry(validation_episode)],
+            "test":[] if test_episode is None else [entry(test_episode)]}}
+    path.write_text(json.dumps(manifest))
+    return path
+
+
+def test_real_e2_yaml_hydra_dataset_integration(tmp_path,monkeypatch):
+    hydra=pytest.importorskip("hydra")
+    torch=pytest.importorskip("torch")
+    from omegaconf import OmegaConf
+    from torch.utils.data import DataLoader
+
+    train=_official_episode(tmp_path,"seed26",26)
+    other_train=_official_episode(tmp_path,"seed27",27)
+    validation=_official_episode(tmp_path,"seed34",34)
+    test_episode=_official_episode(tmp_path,"seed35",35)
+    manifest=_official_manifest(
+        tmp_path/"split.json",train,validation,
+        other_train=other_train,test_episode=test_episode)
+    monkeypatch.setenv("TB_DP_DATA",str(tmp_path))
+    monkeypatch.setenv("TB_DP_SPLIT_MANIFEST",str(manifest))
+    monkeypatch.setenv("TB_DP_EPISODE_ID","seed26")
+    root=__import__("pathlib").Path(__file__).resolve().parents[3]
+    config_dir=root/"packages/force-bench/config/dp"
+
+    cfg=OmegaConf.load(config_dir/"official_allen_key_single_episode_v2.yaml")
+    OmegaConf.resolve(cfg)
+    dataset=hydra.utils.instantiate(cfg.task.dataset)
+    assert dataset.timing.sampling_protocol==CAUSAL_PROTOCOL
+    assert dataset.episode_id_filter=="seed26"
+    assert [path.name for path in dataset.episode_paths]==["seed26"]
+    assert len(dataset)>0
+
+    sample=dataset[0]
+    assert tuple(sample["obs"]["wrist_rgb"].shape)==(2,3,240,320)
+    assert tuple(sample["obs"]["agent_pos"].shape)==(2,10)
+    assert tuple(sample["action"].shape)==(16,10)
+    torch.testing.assert_close(
+        sample["obs"]["wrist_rgb"][0],sample["obs"]["wrist_rgb"][1])
+    torch.testing.assert_close(
+        sample["obs"]["agent_pos"][0],sample["obs"]["agent_pos"][1])
+    torch.testing.assert_close(sample["action"][0],sample["action"][1])
+    batch=next(iter(DataLoader(dataset,batch_size=1,shuffle=False)))
+    assert tuple(batch["action"].shape)==(1,16,10)
+    normalizer=dataset.get_normalizer()
+    assert all(
+        key in normalizer.params_dict
+        for key in ("action","agent_pos","wrist_rgb"))
+    state=normalizer.state_dict()
+    assert len(state)>0
+    for name,value in state.items():
+        if torch.is_tensor(value):
+            assert torch.isfinite(value).all(),name
+    raw={
+        "action":sample["action"],
+        "agent_pos":sample["obs"]["agent_pos"],
+        "wrist_rgb":sample["obs"]["wrist_rgb"]}
+    normalized=normalizer.normalize(raw)
+    restored=normalizer.unnormalize(normalized)
+    for name in raw:
+        assert torch.isfinite(normalized[name]).all(),name
+        assert torch.isfinite(restored[name]).all(),name
+        torch.testing.assert_close(restored[name],raw[name])
+
+    val_dataset=dataset.get_validation_dataset()
+    assert val_dataset.episode_id_filter is None
+    assert val_dataset.timing.sampling_protocol==CAUSAL_PROTOCOL
+    assert [path.name for path in val_dataset.episode_paths]==["seed34"]
+    with pytest.raises(ValueError,match="train split"):
+        val_dataset.get_normalizer()
+
+    full_cfg=OmegaConf.load(config_dir/"official_allen_key_d3_v2.yaml")
+    OmegaConf.resolve(full_cfg)
+    full_dataset=hydra.utils.instantiate(full_cfg.task.dataset)
+    assert {path.name for path in full_dataset.episode_paths}=={
+        "seed26","seed27"}
+
+    from force_bench.dp.evaluate_official_trajectory import _select_episode
+    from force_bench.dp.official_dataset import (
+        ContactBenchOfficialDPDataset,instantiate_evaluation_dataset)
+    config_before=OmegaConf.to_container(
+        cfg.task.dataset,resolve=True)
+    train_eval=instantiate_evaluation_dataset(cfg.task.dataset,"train")
+    assert [path.name for path in train_eval.episode_paths]==["seed26"]
+    _,train_item=_select_episode(train_eval,"seed26")
+    assert train_item["episode"].metadata["episode_id"]=="seed26"
+    with pytest.raises(ValueError,match="matched 0 episodes"):
+        _select_episode(train_eval,"seed27")
+
+    validation_eval=instantiate_evaluation_dataset(
+        cfg.task.dataset,"validation")
+    _,validation_item=_select_episode(validation_eval,"seed34")
+    assert validation_item["episode"].metadata["episode_id"]=="seed34"
+    assert validation_eval.episode_id_filter is None
+    test_eval=instantiate_evaluation_dataset(cfg.task.dataset,"test")
+    _,test_item=_select_episode(test_eval,"seed35")
+    assert test_item["episode"].metadata["episode_id"]=="seed35"
+    assert test_eval.episode_id_filter is None
+    assert train_eval.dataset_identity!=validation_eval.dataset_identity
+    assert validation_eval.dataset_identity!=test_eval.dataset_identity
+    with pytest.raises(ValueError,match="matched 0 episodes"):
+        _select_episode(validation_eval,"missing")
+    assert OmegaConf.to_container(
+        cfg.task.dataset,resolve=True)==config_before
+
+    from force_bench.dp.official_dataset import ContactBenchOfficialDPDataset
+    legacy=ContactBenchOfficialDPDataset(
+        tmp_path,success_only=True,split="train")
+    assert legacy.timing.sampling_protocol==CAUSAL_PROTOCOL_LEGACY
+    legacy_cfg=OmegaConf.load(config_dir/"official_smoke.yaml")
+    OmegaConf.resolve(legacy_cfg)
+    legacy_from_yaml=hydra.utils.instantiate(legacy_cfg.task.dataset)
+    assert legacy_from_yaml.timing.sampling_protocol==CAUSAL_PROTOCOL_LEGACY
+    legacy_eval=instantiate_evaluation_dataset(
+        legacy_cfg.task.dataset,"train")
+    assert legacy_eval.timing.sampling_protocol==CAUSAL_PROTOCOL_LEGACY
+    from hydra.errors import InstantiationException
+    with pytest.raises(
+            InstantiationException,match="matched 0 episodes") as exc_info:
+        hydra.utils.instantiate(cfg.task.dataset,episode_id="missing")
+    assert isinstance(exc_info.value.__cause__,ValueError)
+    assert "matched 0 episodes" in str(exc_info.value.__cause__)

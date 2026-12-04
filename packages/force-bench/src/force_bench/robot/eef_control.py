@@ -29,7 +29,17 @@ class RelativeEEF10DActionAdapter:
         current=self.base.actual_tcp_transform()
         world_delta=target[:3,3]-current[:3,3]
         tool_delta=_matrix_to_rotvec(current[:3,:3].T@target[:3,:3])
-        return self.base.apply(np.r_[world_delta,tool_delta,width],control_dt=control_dt)
+        result = self.base.apply(
+            np.r_[world_delta, tool_delta, width], control_dt=control_dt)
+        result.diagnostics.update({
+            "fixed_chunk_anchor_timestamp": self.anchor.timestamp,
+            "fixed_chunk_anchor_world": self.anchor.world_from_tcp.copy(),
+            "requested_relative_eef_10d": np.asarray(action, float).copy(),
+            "decoded_target_tcp_world": target.copy(),
+            "tcp_tracking_translation_request_m": world_delta.copy(),
+            "tcp_tracking_rotation_request_rad": tool_delta.copy(),
+        })
+        return result
 
     def actual_tcp_transform(self):
         return self.base.actual_tcp_transform()

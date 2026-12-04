@@ -2,6 +2,37 @@
 from __future__ import annotations
 import numpy as np
 
+from force_bench.robot.eef_action import (
+    encode_absolute_eef, encode_relative_eef)
+
+RELATIVE_ACTION_REPRESENTATION = (
+    "fixed_chunk_anchor_relative_eef_xyz_rot6d_absolute_gripper_width_m")
+ABSOLUTE_ACTION_REPRESENTATION = (
+    "world_absolute_eef_xyz_rot6d_absolute_gripper_width_m")
+ACTION_REPRESENTATIONS = (
+    RELATIVE_ACTION_REPRESENTATION, ABSOLUTE_ACTION_REPRESENTATION)
+
+
+def action_representation_from_contract(contract):
+    value=contract.get("action_representation",
+                       contract.get("action_semantics",
+                                    RELATIVE_ACTION_REPRESENTATION))
+    value=str(value)
+    if value not in ACTION_REPRESENTATIONS:
+        raise ValueError(f"unsupported action representation {value!r}")
+    return value
+
+
+def encode_eef_action(representation, *, anchor_world,
+                      target_world, gripper_width_m):
+    representation=str(representation)
+    if representation==RELATIVE_ACTION_REPRESENTATION:
+        return encode_relative_eef(
+            anchor_world,target_world,gripper_width_m)
+    if representation==ABSOLUTE_ACTION_REPRESENTATION:
+        return encode_absolute_eef(target_world,gripper_width_m)
+    raise ValueError(f"unsupported action representation {representation!r}")
+
 EEF_FIELDS={
     "action_anchor_tcp_pose_world_xyzw": (7,),
     "action_tcp_target_world_xyzw": (7,),
