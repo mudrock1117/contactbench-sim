@@ -323,11 +323,29 @@ def main(argv=None):
                     break
         policy_duration = float(env.t)
         physics_steps = int(round(policy_duration * float(env.rig.fps)))
-        report = env.evaluate(
-            run_post_policy_probe=args.post_policy_probe,
-            run_geometry_qa=args.geometry_qa,
-            evaluation_context=(
-                "partial" if args.max_actions is not None else "final"))
+        try:
+            report = env.evaluate(
+                run_post_policy_probe=args.post_policy_probe,
+                run_geometry_qa=args.geometry_qa,
+                evaluation_context=(
+                    "partial" if args.max_actions is not None else "final"))
+        except Exception as error:
+            if writer is not None and env.task_physics is not None:
+                env.task_physics.freeze_policy_end()
+                env.task_physics._evaluation_report = {
+                    "status": "evaluation_exception",
+                    "exception_type": type(error).__name__,
+                    "reason": str(error)}
+                env.task_physics.export_timeseries(
+                    writer.root / "allen_key_physics_60hz.npz")
+                env.task_physics.export_evidence(
+                    writer.root / "allen_key_policy_evidence.json")
+            raise
+        if writer is not None and env.task_physics is not None:
+            env.task_physics.export_timeseries(
+                writer.root / "allen_key_physics_60hz.npz")
+            env.task_physics.export_evidence(
+                writer.root / "allen_key_policy_evidence.json")
         summary = {
             "mode": args.mode,
             **counters.as_dict(),
