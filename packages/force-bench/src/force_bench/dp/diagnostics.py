@@ -29,6 +29,17 @@ def official_executable_slice(action_pred, n_obs_steps=2, n_action_steps=8):
     return action_pred[..., start:stop, :]
 
 
+def official_prediction_sequence(prediction_result):
+    """Return the full diffusion horizon, never the pre-sliced executable action."""
+    if not isinstance(prediction_result, dict):
+        raise TypeError("official prediction result must be a mapping")
+    if "action_pred" not in prediction_result:
+        raise KeyError(
+            "official prediction result is missing full-horizon 'action_pred'; "
+            "the 'action' field is already executable and must not be sliced again")
+    return prediction_result["action_pred"]
+
+
 def rotation_geodesic_deg(first, second):
     first, second = np.asarray(first), np.asarray(second)
     if first.shape != second.shape or first.shape[-1] != 6:
