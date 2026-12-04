@@ -99,6 +99,7 @@ class AllenKeyPolicyRuntime:
         q_carriage_index, key_body_index, link7_body_index, T_body_key,
         T_link7_tcp, key_end_local, key_vertices_local, key_center_mass_local,
         screw_xy, head_top_z_m, block_yaw_rad, key_weight_N, in_hand,
+        return_reference_world, return_reference_source,
         finger_ke_base, finger_ke_scale, notify_flag, thresholds,
         geometry: AllenKeyGeometryContext,
     ):
@@ -120,6 +121,13 @@ class AllenKeyPolicyRuntime:
         self.block_yaw_rad = float(block_yaw_rad)
         self.key_weight_N = float(key_weight_N)
         self.in_hand = bool(in_hand)
+        self.return_reference_world = (
+            None if return_reference_world is None
+            else np.asarray(return_reference_world, float).copy())
+        if (self.return_reference_world is not None
+                and self.return_reference_world.shape != (3,)):
+            raise ValueError("return_reference_world must be a world xyz vector")
+        self.return_reference_source = str(return_reference_source)
         self.finger_ke_base = np.asarray(finger_ke_base, float).copy()
         self.finger_ke_scale_target = float(finger_ke_scale)
         self.notify_flag = notify_flag
@@ -345,6 +353,9 @@ class AllenKeyPolicyRuntime:
         if self._initial_screw_angle is None:
             self._initial_screw_angle = q
             self._initial_tool_xy = tool[:2, 3].copy()
+            if self.return_reference_world is None:
+                self.return_reference_world = tool[:3, 3].copy()
+                self.return_reference_source = "first_measured_tool_pose"
             self._initial_tool_com_z = float(
                 (tool[:3, :3] @ self.key_center_mass_local + tool[:3, 3])[2])
         self._had_bilateral_grasp |= padL > 0.5 and padR > 0.5
@@ -713,6 +724,9 @@ class AllenKeyPolicyRuntime:
             finger_dof_m=np.asarray(
                 [r.finger_dof_m for r in rows], np.float64),
             tcp_world=np.asarray([r.tcp_world for r in rows], np.float64),
+            tool_world=np.asarray([r.tool_world for r in rows], np.float64),
+            return_reference_world_m=np.asarray(
+                self.return_reference_world, np.float64),
             policy_end_history_index=np.int64(
                 len(rows) if self.policy_end_history_index is None
                 else self.policy_end_history_index),
