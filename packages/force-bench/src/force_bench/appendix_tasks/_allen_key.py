@@ -1180,7 +1180,8 @@ def run(mode: str):
             # Expert release uses the mounted task joint coordinate.  With
             # GelSight, each DOF includes finger_offset(); the original 1 mm
             # release tolerance remains unchanged.
-            release_finger_dof_m=max(0.0, F_OPEN_DOF - 1.0 * MM)),
+            release_finger_dof_m=max(0.0, F_OPEN_DOF - 1.0 * MM),
+            tool_stop_speed_m_s=0.002),
         geometry=policy_geometry)
 
     # ── expert state ────────────────────────────────────────────────────
