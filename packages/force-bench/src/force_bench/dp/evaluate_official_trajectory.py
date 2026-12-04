@@ -9,8 +9,8 @@ from pathlib import Path
 import numpy as np
 import torch
 from force_bench.data.timebase import causal_indices
-from force_bench.robot.eef_action import relative_eef_history
-from .official_contract import encode_eef_action
+from .official_contract import (
+    encode_eef_action, encode_eef_observation_history)
 from .diagnostics import (
     action_error, official_executable_slice, official_prediction_sequence,
     predict_with_seed, tensor_summary)
@@ -45,7 +45,8 @@ def _window(dataset,item,anchor_index):
     poses=np.stack([_pose_matrix(
         episode["action_anchor_tcp_pose_world_xyzw"][i]) for i in hidx])
     widths=np.asarray(episode["action_anchor_gripper_width_m"])[hidx]
-    agent=relative_eef_history(poses,widths,anchor).astype(np.float32)
+    agent=encode_eef_observation_history(
+        dataset.observation_representation,poses,widths,anchor)
     query=ticks[anchor_index:anchor_index+8]
     aidx=causal_indices(
         source_t,query,protocol=dataset.timing.sampling_protocol)
@@ -197,6 +198,7 @@ def main(argv=None):
             "evaluation_dataset_identity":dataset.dataset_identity,
             "sampling_protocol":dataset.timing.sampling_protocol,
             "action_representation":dataset.action_representation,
+            "observation_representation":dataset.observation_representation,
             "aggregate":{"translation_mm":aggregate("translation_mm"),
                          "rotation_deg":aggregate("rotation_deg"),
                          "gripper_mm":aggregate("gripper_mm")},

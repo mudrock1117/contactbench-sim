@@ -10,7 +10,7 @@ from .diagnostics import (
     action_error, model_state_fingerprint, predict_with_seed, tensor_summary)
 from .official import validate_checkpoint_contract, workspace_from_yaml
 from .official_dataset import instantiate_evaluation_dataset
-from .official_contract import action_representation_from_contract
+from .official_contract import (\n    action_representation_from_contract, observation_representation_from_contract)
 from .transport import InferenceClient
 
 
@@ -58,7 +58,7 @@ def main(argv=None):
             remote=client.predict(
                 agent_np,{"wrist":image_uint8},seed=seed,return_details=True,
                 task_name=str(workspace.cfg.task_name),
-                action_representation=action_representation)
+                action_representation=action_representation,\n                observation_representation=observation_representation)
             remote_action=remote["actions"]
             comparisons.append({
                 "seed":seed,
@@ -79,7 +79,7 @@ def main(argv=None):
                   "agent_pos":tensor_summary(agent_np)},
         "local_model":model_state_fingerprint(policy),
         "checkpoint_state":checkpoint_state,
-        "action_representation":action_representation,
+        "action_representation":action_representation,\n        "observation_representation":observation_representation,
         "training_episode_id":workspace.cfg.get(
             "contactbench_contract",{}).get("train_episode_id"),
         "evaluation_dataset_identity":dataset.dataset_identity,

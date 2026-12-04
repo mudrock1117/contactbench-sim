@@ -5,7 +5,9 @@ import torch
 from .official import validate_checkpoint_contract, workspace_from_yaml
 from .transport import receive_arrays, send_arrays
 from .diagnostics import model_state_fingerprint, predict_with_seed
-from .official_contract import action_representation_from_contract
+from .official_contract import (
+    action_representation_from_contract,
+    observation_representation_from_contract)
 
 def main(argv=None):
     p=argparse.ArgumentParser(description="Pinned official DP inference server")
@@ -23,11 +25,15 @@ def main(argv=None):
     fingerprint=model_state_fingerprint(policy)
     action_representation=action_representation_from_contract(
         checkpoint_state["contract"])
+    observation_representation=observation_representation_from_contract(
+        checkpoint_state["contract"])
     print(json.dumps({"event":"ready","implementation":"real-stanford/diffusion_policy@5ba07ac",
                       "host":a.host,"port":a.port,"n_action_steps":action_steps,
                       "inference_model":checkpoint_state["inference_model"],
                       "legacy_contract":checkpoint_state["legacy_contract"],
-                      "action_representation":action_representation}),flush=True)
+                      "action_representation":action_representation,
+                      "observation_representation":
+                          observation_representation}),flush=True)
     with socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
         listener.bind((a.host,a.port)); listener.listen(1)
@@ -59,6 +65,19 @@ def main(argv=None):
                                 f"checkpoint action representation "
                                 f"{action_representation!r} cannot serve "
                                 f"{requested_representation!r}")
+                        requested_observation = (
+                            bytes(request[
+                                "expected_observation_representation"]).decode()
+                            if "expected_observation_representation" in request
+                            else None)
+                        if requested_observation is None:
+                            raise ValueError(
+                                "client must declare observation representation")
+                        if requested_observation != observation_representation:
+                            raise ValueError(
+                                f"checkpoint observation representation "
+                                f"{observation_representation!r} cannot serve "
+                                f"{requested_observation!r}")
                         raw_image=np.asarray(request["rgb_wrist"])
                         raw_agent=np.asarray(request["proprio"])
                         if raw_image.shape!=(obs_steps,*image_shape):
@@ -80,7 +99,10 @@ def main(argv=None):
                         response={
                             "actions":action,
                             "action_representation":np.frombuffer(
-                                action_representation.encode(),dtype=np.uint8)}
+                                action_representation.encode(),dtype=np.uint8),
+                            "observation_representation":np.frombuffer(
+                                observation_representation.encode(),
+                                dtype=np.uint8)}
                         if bool(request.get("return_details",np.asarray(False)).item()):
                             response["action_pred"]=result["action_pred"][0].cpu().numpy()
                             response["model_sha256"]=np.frombuffer(

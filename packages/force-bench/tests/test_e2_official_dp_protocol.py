@@ -367,3 +367,70 @@ def test_real_e2_yaml_hydra_dataset_integration(tmp_path,monkeypatch):
         hydra.utils.instantiate(cfg.task.dataset,episode_id="missing")
     assert isinstance(exc_info.value.__cause__,ValueError)
     assert "matched 0 episodes" in str(exc_info.value.__cause__)
+
+
+def test_b6_absolute_observation_encoding_preserves_world_pose_history():
+    from force_bench.dp.official_contract import (
+        ABSOLUTE_OBSERVATION_REPRESENTATION,
+        RELATIVE_OBSERVATION_REPRESENTATION,
+        encode_eef_observation_history)
+    first=np.eye(4); first[:3,3]=[0.1,-0.2,0.3]
+    second=np.eye(4)
+    second[:3,:3]=np.array([[0.,-1.,0.],[1.,0.,0.],[0.,0.,1.]])
+    second[:3,3]=[0.4,0.5,0.6]
+    widths=np.array([0.03,0.04])
+    encoded=encode_eef_observation_history(
+        ABSOLUTE_OBSERVATION_REPRESENTATION,[first,second],widths,second)
+    assert encoded.shape==(2,10)
+    np.testing.assert_allclose(encoded[:,0:3],[[0.1,-0.2,0.3],[0.4,0.5,0.6]])
+    np.testing.assert_allclose(encoded[:,3:9],[
+        [1,0,0,0,1,0],[0,1,0,-1,0,0]],atol=1e-7)
+    np.testing.assert_allclose(encoded[:,-1],widths)
+    relative=encode_eef_observation_history(
+        RELATIVE_OBSERVATION_REPRESENTATION,[first,second],widths,second)
+    np.testing.assert_allclose(relative[-1,0:3],0,atol=1e-7)
+    np.testing.assert_allclose(relative[-1,3:9],[1,0,0,0,1,0],atol=1e-7)
+
+
+def test_b6_observation_contract_defaults_legacy_and_rejects_semantic_mismatch():
+    from force_bench.dp.official_contract import (
+        ABSOLUTE_OBSERVATION_REPRESENTATION,
+        RELATIVE_OBSERVATION_REPRESENTATION,
+        observation_representation_from_contract)
+    assert observation_representation_from_contract({})==RELATIVE_OBSERVATION_REPRESENTATION
+    assert observation_representation_from_contract({
+        "observation_representation":ABSOLUTE_OBSERVATION_REPRESENTATION
+    })==ABSOLUTE_OBSERVATION_REPRESENTATION
+    with pytest.raises(ValueError,match="unsupported observation representation"):
+        observation_representation_from_contract({
+            "observation_representation":"same_shape_but_wrong_semantics"})
+
+
+def test_b6_dataset_evaluator_and_online_use_shared_observation_encoder():
+    import inspect
+    from force_bench.dp import (
+        evaluate_official_trajectory, official_dataset, run_official_closed_loop)
+    for module in (
+            official_dataset,evaluate_official_trajectory,run_official_closed_loop):
+        assert "encode_eef_observation_history" in inspect.getsource(module)
+    signature=inspect.signature(
+        official_dataset.ContactBenchOfficialDPDataset.__init__)
+    assert signature.parameters["observation_representation"].default.endswith(
+        "relative_eef_history_xyz_rot6d_absolute_gripper_width_m")
+
+
+def test_b6_absolute_state_config_changes_only_observation_protocol():
+    from pathlib import Path
+    from omegaconf import OmegaConf
+    config_dir=Path(__file__).parents[1]/"config"/"dp"
+    old=OmegaConf.load(
+        config_dir/"official_allen_key_single_episode_absolute_v2.yaml")
+    new=OmegaConf.load(
+        config_dir/"official_allen_key_single_episode_absolute_state_v2.yaml")
+    assert old.task.dataset.action_representation==new.task.dataset.action_representation
+    assert old.contactbench_contract.action_representation==new.contactbench_contract.action_representation
+    assert old.task.dataset.observation_representation!=new.task.dataset.observation_representation
+    assert new.task.dataset.observation_representation==new.contactbench_contract.observation_representation
+    for key in ("horizon","n_obs_steps","n_action_steps","shape_meta","policy","optimizer"):
+        assert OmegaConf.to_container(old[key],resolve=False)==OmegaConf.to_container(
+            new[key],resolve=False)

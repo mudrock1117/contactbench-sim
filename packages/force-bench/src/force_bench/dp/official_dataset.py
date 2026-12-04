@@ -13,10 +13,11 @@ from force_bench.data.dataset import EpisodeWindowDataset, WindowSpec
 from force_bench.data.episode import discover_episodes
 from force_bench.data.timebase import (
     CAUSAL_PROTOCOL, CAUSAL_PROTOCOL_LEGACY, PolicyTimeConfig, causal_indices)
-from force_bench.robot.eef_action import encode_relative_eef, relative_eef_history
 from force_bench.dp.official import activate_upstream
 from force_bench.dp.official_contract import (
-    RELATIVE_ACTION_REPRESENTATION, encode_eef_action,
+    RELATIVE_ACTION_REPRESENTATION,
+    RELATIVE_OBSERVATION_REPRESENTATION,
+    encode_eef_action, encode_eef_observation_history,
     official_action_query_times, validate_eef_episode_arrays)
 
 activate_upstream()
@@ -169,7 +170,8 @@ class ContactBenchOfficialDPDataset(BaseImageDataset):
                  val_ratio=0.0, split_manifest=None, split="train",
                  episode_id=None,
                  sampling_protocol=CAUSAL_PROTOCOL_LEGACY,
-                 action_representation=RELATIVE_ACTION_REPRESENTATION):
+                 action_representation=RELATIVE_ACTION_REPRESENTATION,
+                 observation_representation=RELATIVE_OBSERVATION_REPRESENTATION):
         super().__init__()
         split = "validation" if split == "val" else str(split)
         if split not in _SPLITS:
@@ -179,11 +181,15 @@ class ContactBenchOfficialDPDataset(BaseImageDataset):
         self.split_manifest = None if split_manifest is None else str(split_manifest)
         self.camera = str(camera)
         self.action_representation = str(action_representation)
+        self.observation_representation = str(observation_representation)
         # Validate before reading episodes; protocol selection is never inferred
         # from action value ranges.
         encode_eef_action(
             self.action_representation,anchor_world=np.eye(4),
             target_world=np.eye(4),gripper_width_m=0.0)
+        encode_eef_observation_history(
+            self.observation_representation,
+            np.stack((np.eye(4),np.eye(4))),np.zeros(2),np.eye(4))
         self.episode_id_filter = None if episode_id is None else str(episode_id)
         self.timing = PolicyTimeConfig(
             60, float(policy_hz), int(observation_horizon), int(horizon),
@@ -195,7 +201,8 @@ class ContactBenchOfficialDPDataset(BaseImageDataset):
             camera=camera, success_only=success_only, seed=seed,
             val_ratio=val_ratio, split_manifest=split_manifest,
             episode_id=episode_id, sampling_protocol=sampling_protocol,
-            action_representation=action_representation)
+            action_representation=action_representation,
+            observation_representation=observation_representation)
         splits = resolve_episode_splits(
             data_path, split_manifest, val_ratio=val_ratio, seed=seed,
             success_only=success_only)
@@ -283,7 +290,8 @@ class ContactBenchOfficialDPDataset(BaseImageDataset):
             _pose_matrix(ep["action_anchor_tcp_pose_world_xyzw"][i])
             for i in hidx])
         widths = np.asarray(ep["action_anchor_gripper_width_m"])[hidx]
-        agent = relative_eef_history(hposes, widths, anchor)
+        agent = encode_eef_observation_history(
+            self.observation_representation,hposes,widths,anchor)
         return {
             "agent_pos": agent.astype(np.float32),
             "action": actions.astype(np.float32),
@@ -293,6 +301,7 @@ class ContactBenchOfficialDPDataset(BaseImageDataset):
             "episode_path": str(ep.path),
             "sampling_protocol": self.timing.sampling_protocol,
             "action_representation": self.action_representation,
+            "observation_representation": self.observation_representation,
         }
 
     def __getitem__(self, index):

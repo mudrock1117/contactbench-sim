@@ -6,13 +6,17 @@ import numpy as np
 from force_bench.data.timebase import PolicyTimeConfig
 from force_bench.policy.env import ClosedLoopPolicyEnv, PolicyEnvConfig
 from force_bench.policy.evaluation import CardRetrievalPolicyEvaluator
-from force_bench.robot.eef_action import _matrix_to_rotvec
+from force_bench.robot.eef_action import (
+    _matrix_to_rotvec, pose_xyzw_to_matrix)
 from .diagnostics import (
     ClosedLoopDiagnosticWriter, physical_snapshot, timed_prediction)
 from .transport import InferenceClient
 from .official_contract import (
     ABSOLUTE_ACTION_REPRESENTATION, ACTION_REPRESENTATIONS,
-    RELATIVE_ACTION_REPRESENTATION)
+    RELATIVE_ACTION_REPRESENTATION,
+    OBSERVATION_REPRESENTATIONS,
+    RELATIVE_OBSERVATION_REPRESENTATION,
+    encode_eef_observation_history)
 
 
 def _pose_error(target, actual):
@@ -56,6 +60,9 @@ def main(argv=None):
     p.add_argument(
         "--action-representation",choices=ACTION_REPRESENTATIONS,
         default=RELATIVE_ACTION_REPRESENTATION)
+    p.add_argument(
+        "--observation-representation",choices=OBSERVATION_REPRESENTATIONS,
+        default=RELATIVE_OBSERVATION_REPRESENTATION)
     p.add_argument("--policy-hz",type=float,choices=(12.0,),default=12.0,
                    help="must match official B1 training config")
     p.add_argument("--diagnostics-dir",
@@ -86,14 +93,26 @@ def main(argv=None):
         client=InferenceClient(a.host,a.port)
         while not env.done:
             history=obs["history"]; images=np.stack([x["rgb"] for x in history])
-            agent=np.asarray(obs["eef_relative_history"],dtype=np.float32)
             anchor_before_request=env.tcp_adapter.actual_tcp_transform().copy()
+            history_poses=np.stack([
+                pose_xyzw_to_matrix(x["tcp_pose_world_xyzw"])
+                for x in history])
+            history_widths=np.asarray([
+                x["robot_joint_position"][7:9].sum()
+                for x in history],dtype=np.float64)
+            agent=encode_eef_observation_history(
+                a.observation_representation,history_poses,
+                history_widths,anchor_before_request)
+            if agent.shape!=(2,10) or not np.isfinite(agent).all():
+                raise ValueError(
+                    f"invalid online agent_pos {agent.shape}")
             width_before=float(obs["robot_joint_position"][7:9].sum())
             seed=(None if a.inference_seed is None
                   else a.inference_seed+replans)
             chunk,request_elapsed=timed_prediction(
                 client,agent,{"wrist":images},seed=seed,task_name=a.scene,
-                action_representation=a.action_representation)
+                action_representation=a.action_representation,
+                observation_representation=a.observation_representation)
             if chunk.shape!=(8,10) or not np.isfinite(chunk).all():
                 raise ValueError(f"official predict_action must return [8,10], got {chunk.shape}")
             if writer is not None:
