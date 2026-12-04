@@ -97,6 +97,30 @@ def test_short_replay_unmeasured_metrics_are_null_and_strict_json():
     json.dumps(report, allow_nan=False)
 
 
+def test_ten_second_partial_replay_stays_unfinalized():
+    runtime = _short_runtime()
+    template = runtime.history[0]
+    runtime.history = [
+        SimpleNamespace(**{**vars(template), "timestamp": (index + 1) / 60})
+        for index in range(600)
+    ]
+    runtime.body_q_history = [
+        np.zeros((0, 7), dtype=float) for _ in runtime.history]
+    runtime.policy_end_history_index = len(runtime.history)
+    runtime.policy_end_timestamp = runtime.history[-1].timestamp
+    runtime.policy_end_state = runtime.history[-1]
+
+    report = _allen_runtime_report(
+        runtime, runtime.policy_end_timestamp, evaluation_context="partial")
+    assert report["policy_physics_steps"] == 600
+    assert report["policy_sim_duration_s"] == pytest.approx(10.0)
+    assert report["strict_success"] is None
+    assert report["evaluation_finalized"] is False
+    assert report["failed_checks"]
+    validate_evaluation_report(report)
+    json.dumps(report, allow_nan=False)
+
+
 def test_final_evaluation_preserves_measured_failure_verdict():
     report = _allen_runtime_report(
         _short_runtime(), 1 / 60, evaluation_context="final")
