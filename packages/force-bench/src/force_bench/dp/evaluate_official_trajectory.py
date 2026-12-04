@@ -11,7 +11,8 @@ import torch
 from force_bench.data.timebase import causal_indices
 from force_bench.robot.eef_action import relative_eef_history
 from .official_contract import encode_eef_action
-from .diagnostics import action_error, predict_with_seed, tensor_summary
+from .diagnostics import (
+    action_error, official_executable_slice, predict_with_seed, tensor_summary)
 from .official import validate_checkpoint_contract, workspace_from_yaml
 from .official_dataset import _pose_matrix, instantiate_evaluation_dataset
 
@@ -48,9 +49,11 @@ def _window(dataset,item,anchor_index):
     aidx=causal_indices(
         source_t,query,protocol=dataset.timing.sampling_protocol)
     expert=np.stack([encode_eef_action(
-        dataset.action_representation,anchor,
-        _pose_matrix(episode["action_tcp_target_world_xyzw"][i]),
-        episode["action_gripper_width_m"][i]) for i in aidx]).astype(np.float32)
+        dataset.action_representation,
+        anchor_world=anchor,
+        target_world=_pose_matrix(episode["action_tcp_target_world_xyzw"][i]),
+        gripper_width_m=episode["action_gripper_width_m"][i])
+        for i in aidx]).astype(np.float32)
     camera=item["cameras"][dataset.camera]
     aligned=dataset.base._causal_images(camera,state_t)
     if not aligned["valid"].all():
@@ -75,14 +78,28 @@ def main(argv=None):
     parser.add_argument("--device",default="cuda:0")
     parser.add_argument("--output-dir",required=True)
     args=parser.parse_args(argv)
-    if args.duration<=0 or args.interval_actions<1:
-        parser.error("duration and interval-actions must be positive")
+    if (not np.isfinite(args.start_time) or args.start_time < 0
+            or not np.isfinite(args.duration) or args.duration <= 0
+            or args.interval_actions < 1):
+        parser.error("start-time must be finite and nonnegative; duration and interval-actions must be positive")
 
     workspace=workspace_from_yaml(args.config)
+    n_obs_steps=int(workspace.cfg.n_obs_steps)
+    n_action_steps=int(workspace.cfg.n_action_steps)
+    if n_obs_steps != 2 or n_action_steps != 8:
+        raise ValueError(
+            "this evaluator currently requires the pinned official "
+            "2-observation/8-executable-action protocol; got "
+            f"n_obs_steps={n_obs_steps}, n_action_steps={n_action_steps}")
     payload=workspace.load_checkpoint(path=args.checkpoint,map_location=args.device)
     checkpoint_state=validate_checkpoint_contract(
         workspace.cfg,payload,workspace=workspace)
-    policy=(getattr(workspace,"ema_model",None) or workspace.model).to(args.device).eval()
+    inference_name=checkpoint_state["inference_model"]
+    policy=getattr(workspace,inference_name,None)
+    if policy is None:
+        raise ValueError(
+            f"checkpoint contract selects {inference_name}, but workspace has no such model")
+    policy=policy.to(args.device).eval()
     dataset=instantiate_evaluation_dataset(
         workspace.cfg.task.dataset,args.split)
     _,item=_select_episode(dataset,args.episode)
@@ -90,7 +107,14 @@ def main(argv=None):
     first=int(np.searchsorted(ticks,args.start_time,side="left"))
     last=float(args.start_time+args.duration)
     anchors=list(range(first,len(ticks),args.interval_actions))
-    anchors=[index for index in anchors if ticks[index]<last and index+7<len(ticks)]
+    anchors=[index for index in anchors
+             if ticks[index]<last and index+n_action_steps<=len(ticks)]
+    if not anchors:
+        raise ValueError(
+            "evaluation selection contains no complete executable action windows; "
+            f"split={args.split!r}, episode={item['episode'].metadata['episode_id']!r}, "
+            f"start_time={args.start_time}, duration={args.duration}, "
+            f"interval_actions={args.interval_actions}")
 
     rows=[]; windows=[]
     for window_number,anchor_index in enumerate(anchors):
@@ -98,11 +122,23 @@ def main(argv=None):
         observation={
             "wrist_rgb":torch.from_numpy(sample["rgb"]).float().unsqueeze(0).to(args.device)/255.0,
             "agent_pos":torch.from_numpy(sample["agent"]).unsqueeze(0).to(args.device)}
-        prediction=predict_with_seed(
-            policy,observation,args.seed+window_number)["action"][0].cpu().numpy()
+        raw_prediction=predict_with_seed(
+            policy,observation,args.seed+window_number)["action"]
+        if raw_prediction.ndim != 3 or raw_prediction.shape[0] != 1:
+            raise ValueError(
+                "official policy prediction must have shape [1,horizon,action_dim], "
+                f"got {tuple(raw_prediction.shape)}")
+        prediction=official_executable_slice(
+            raw_prediction.detach().cpu().numpy(),
+            n_obs_steps=n_obs_steps,
+            n_action_steps=n_action_steps)[0]
+        if prediction.shape != sample["expert"].shape:
+            raise ValueError(
+                f"executable prediction shape {prediction.shape} differs from "
+                f"expert action shape {sample['expert'].shape}")
         errors=action_error(prediction,sample["expert"])
         per_action=[]
-        for action_index in range(8):
+        for action_index in range(n_action_steps):
             row={
                 "window":window_number,"policy_action":anchor_index+action_index,
                 "action_position":action_index,
@@ -136,7 +172,15 @@ def main(argv=None):
 
     output=Path(args.output_dir); output.mkdir(parents=True,exist_ok=True)
     report={"mode":"teacher_forced_recorded_expert_history",
-            "closed_loop":False,"episode":str(item["episode"].metadata["episode_id"]),
+            "closed_loop":False,
+            "evaluation_protocol":"official_executable_slice",
+            "n_obs_steps":n_obs_steps,"n_action_steps":n_action_steps,
+            "checkpoint_path":str(Path(args.checkpoint).resolve()),
+            "device":str(args.device),"seed":int(args.seed),
+            "start_time_s":float(args.start_time),
+            "duration_s":float(args.duration),
+            "interval_actions":int(args.interval_actions),
+            "episode":str(item["episode"].metadata["episode_id"]),
             "episode_path":str(item["episode"].path),
             "split":args.split,"window_count":len(windows),
             "checkpoint_state":checkpoint_state,
