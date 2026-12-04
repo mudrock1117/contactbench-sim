@@ -76,7 +76,8 @@ task:
     horizon: 16
     camera: wrist
     sampling_protocol: causal_v2_tolerant
-    action_representation: world_absolute_eef_xyz_rot6d_absolute_gripper_width_m\n    observation_representation: current_anchor_relative_eef_history_xyz_rot6d_absolute_gripper_width_m
+    action_representation: world_absolute_eef_xyz_rot6d_absolute_gripper_width_m
+    observation_representation: current_anchor_relative_eef_history_xyz_rot6d_absolute_gripper_width_m
     split_manifest: ${oc.env:TB_DP_SPLIT_MANIFEST}
     episode_id: ${oc.env:TB_DP_EPISODE_ID}
     success_only: true

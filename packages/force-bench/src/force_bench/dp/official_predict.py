@@ -2,7 +2,8 @@ from __future__ import annotations
 import argparse, json, numpy as np, torch
 from .official import validate_checkpoint_contract, workspace_from_yaml
 from .official_dataset import instantiate_evaluation_dataset
-from .official_contract import (\n    action_representation_from_contract, observation_representation_from_contract)
+from .official_contract import (
+    action_representation_from_contract, observation_representation_from_contract)
 
 def main(argv=None):
     p=argparse.ArgumentParser(description="Offline prediction with the configured official dataset")
