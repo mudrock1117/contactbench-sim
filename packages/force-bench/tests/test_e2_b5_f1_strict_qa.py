@@ -28,10 +28,11 @@ def _row(index, *, inserted=False, table=0.0, pads=(1.0, 1.0),
         key_end_world=np.array((0.0, 0.0, 0.1)))
 
 
-def _events(rows, *, in_hand=True):
+def _events(rows, *, in_hand=True, release_finger_dof_m=0.039):
     return detect_allen_key_events(
         rows, in_hand=in_hand, contact_free_N=0.01,
-        head_top_z_m=0.0, stop_speed_m_s=0.005, stop_duration_s=0.4, fps=60)
+        head_top_z_m=0.0, stop_speed_m_s=0.005, stop_duration_s=0.4, fps=60,
+        release_finger_dof_m=release_finger_dof_m)
 
 
 def test_return_to_table_does_not_pollute_initial_holding_window():
@@ -53,6 +54,27 @@ def test_release_frames_are_excluded_from_held_mask():
     release=result["events"]["tool_release"]["index"]
     assert release==8
     assert not result["masks"]["held"][release:].any()
+
+
+def test_gelsight_mounted_release_uses_task_joint_coordinate():
+    rows=[_row(i, fingers=(0.005, 0.005)) for i in range(8)]
+    rows += [_row(i, fingers=(0.01558, 0.01558), pads=(0.0, 0.0))
+             for i in range(8, 15)]
+    result=_events(rows, release_finger_dof_m=0.01458)
+    release=result["events"]["tool_release"]
+    assert release["status"]=="measured"
+    assert release["index"]==8
+    assert release["evidence"]["gripper_width_threshold_m"]==pytest.approx(
+        0.02916)
+
+
+def test_tool_still_held_below_release_reference_is_not_released():
+    rows=[_row(i, fingers=(0.005, 0.005)) for i in range(8)]
+    rows += [_row(i, fingers=(0.014, 0.014)) for i in range(8, 40)]
+    result=_events(rows, release_finger_dof_m=0.01458)
+    assert result["events"]["tool_release"]["status"]=="not_measured"
+    assert result["events"]["placed_and_still_start"]["status"]=="not_measured"
+    assert result["windows"]["post_release_clear"] is None
 
 
 def test_transient_insert_loss_is_not_final_extraction():
