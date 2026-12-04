@@ -6,7 +6,9 @@ import pytest
 
 from force_bench.dp.official_contract import (
     ABSOLUTE_ACTION_REPRESENTATION,
+    ABSOLUTE_OBSERVATION_REPRESENTATION,
     RELATIVE_ACTION_REPRESENTATION,
+    RELATIVE_OBSERVATION_REPRESENTATION,
     action_representation_from_contract,
     encode_eef_action,
 )
@@ -88,9 +90,19 @@ def test_absolute_profile_declares_dataset_and_checkpoint_contract():
 
 
 @pytest.mark.parametrize(
-    "representation",
-    (ABSOLUTE_ACTION_REPRESENTATION, RELATIVE_ACTION_REPRESENTATION))
-def test_teacher_forced_window_uses_dataset_action_encoding(representation):
+    "representation,observation_representation",
+    (
+        (RELATIVE_ACTION_REPRESENTATION,
+         RELATIVE_OBSERVATION_REPRESENTATION),
+        (ABSOLUTE_ACTION_REPRESENTATION,
+         RELATIVE_OBSERVATION_REPRESENTATION),
+        (RELATIVE_ACTION_REPRESENTATION,
+         ABSOLUTE_OBSERVATION_REPRESENTATION),
+        (ABSOLUTE_ACTION_REPRESENTATION,
+         ABSOLUTE_OBSERVATION_REPRESENTATION),
+    ))
+def test_teacher_forced_window_uses_dataset_action_encoding(
+        representation, observation_representation):
     from types import SimpleNamespace
 
     from force_bench.data.timebase import CAUSAL_PROTOCOL, causal_indices
@@ -105,13 +117,17 @@ def test_teacher_forced_window_uses_dataset_action_encoding(representation):
                 "timestamps": np.arange(62, dtype=np.float64) / 60.0,
                 "action_anchor_tcp_pose_world_xyzw": [],
                 "action_tcp_target_world_xyzw": [],
-                "action_anchor_gripper_width_m": np.full(61, 0.04),
+                "action_anchor_gripper_width_m": np.linspace(0.03, 0.04, 61),
                 "action_gripper_width_m": np.linspace(0.01, 0.04, 61),
             }
             for index in range(61):
                 angle = index * 0.003
                 q = [0.0, 0.0, np.sin(angle / 2), np.cos(angle / 2)]
-                anchor = [0.35, -0.02, 0.18, *q]
+                anchor = [
+                    0.35 + index * 5e-5,
+                    -0.02 - index * 1e-5,
+                    0.18 + index * 2e-5,
+                    *q]
                 target = [
                     0.35 + index * 1e-4, -0.02 + index * 2e-5,
                     0.18 + index * 1e-5, *q]
@@ -136,6 +152,7 @@ def test_teacher_forced_window_uses_dataset_action_encoding(representation):
     dataset = SimpleNamespace(
         timing=SimpleNamespace(sampling_protocol=CAUSAL_PROTOCOL),
         action_representation=representation,
+        observation_representation=observation_representation,
         camera="wrist",
         base=Base())
     item = {
@@ -170,6 +187,47 @@ def test_teacher_forced_window_uses_dataset_action_encoding(representation):
     np.testing.assert_allclose(
         sample["expert"][:, 9],
         episode["action_gripper_width_m"][expected_indices], atol=1e-7)
+
+    history_indices = causal_indices(
+        source_t, ticks[[0, 1]], protocol=CAUSAL_PROTOCOL)
+    expected_widths = episode["action_anchor_gripper_width_m"][history_indices]
+    assert sample["agent"].shape == (2, 10)
+    np.testing.assert_allclose(sample["agent"][:, 9], expected_widths, atol=1e-7)
+    np.testing.assert_allclose(sample["rgb_times"], ticks[[0, 1]], atol=1e-12)
+    assert sample["rgb_times"][0] < sample["rgb_times"][1]
+
+    if observation_representation == RELATIVE_OBSERVATION_REPRESENTATION:
+        np.testing.assert_allclose(sample["agent"][-1, :3], 0.0, atol=1e-7)
+        np.testing.assert_allclose(
+            sample["agent"][-1, 3:9], [1, 0, 0, 0, 1, 0], atol=1e-7)
+    else:
+        expected_poses = np.stack([
+            _pose_matrix(
+                episode["action_anchor_tcp_pose_world_xyzw"][index])
+            for index in history_indices])
+        expected_agent = np.stack([
+            encode_absolute_eef(pose, width)
+            for pose, width in zip(expected_poses, expected_widths)])
+        np.testing.assert_allclose(sample["agent"], expected_agent, atol=1e-7)
+        assert not np.allclose(sample["agent"][0, :3],
+                               sample["agent"][1, :3])
+        assert not np.allclose(sample["agent"][0, 3:9],
+                               sample["agent"][1, 3:9])
+
+    # Observation semantics cannot alter the action labels.
+    other_observation = (
+        ABSOLUTE_OBSERVATION_REPRESENTATION
+        if observation_representation == RELATIVE_OBSERVATION_REPRESENTATION
+        else RELATIVE_OBSERVATION_REPRESENTATION)
+    other_dataset = SimpleNamespace(
+        timing=SimpleNamespace(sampling_protocol=CAUSAL_PROTOCOL),
+        action_representation=representation,
+        observation_representation=other_observation,
+        camera="wrist",
+        base=Base())
+    other_sample = _window(other_dataset, item, 1)
+    np.testing.assert_allclose(other_sample["expert"], sample["expert"],
+                               atol=1e-7)
 
 
 def test_official_executable_slice_selects_indices_one_through_eight():

@@ -427,10 +427,36 @@ def test_b6_absolute_state_config_changes_only_observation_protocol():
         config_dir/"official_allen_key_single_episode_absolute_v2.yaml")
     new=OmegaConf.load(
         config_dir/"official_allen_key_single_episode_absolute_state_v2.yaml")
-    assert old.task.dataset.action_representation==new.task.dataset.action_representation
-    assert old.contactbench_contract.action_representation==new.contactbench_contract.action_representation
-    assert old.task.dataset.observation_representation!=new.task.dataset.observation_representation
-    assert new.task.dataset.observation_representation==new.contactbench_contract.observation_representation
-    for key in ("horizon","n_obs_steps","n_action_steps","shape_meta","policy","optimizer"):
-        assert OmegaConf.to_container(old[key],resolve=False)==OmegaConf.to_container(
-            new[key],resolve=False)
+    old_dict=OmegaConf.to_container(old,resolve=False)
+    new_dict=OmegaConf.to_container(new,resolve=False)
+    assert old_dict["task"]["dataset"]["action_representation"]==new_dict["task"]["dataset"]["action_representation"]
+    assert old_dict["contactbench_contract"]["action_representation"]==new_dict["contactbench_contract"]["action_representation"]
+    assert old_dict["task"]["dataset"]["observation_representation"]!=new_dict["task"]["dataset"]["observation_representation"]
+    assert new_dict["task"]["dataset"]["observation_representation"]==new_dict["contactbench_contract"]["observation_representation"]
+    for key in ("horizon","n_obs_steps","n_action_steps","shape_meta","policy",
+                "optimizer","dataloader","val_dataloader","training"):
+        assert old_dict[key]==new_dict[key]
+    assert old_dict["dataloader"]["batch_size"]==new_dict["dataloader"]["batch_size"]==4
+    for key in ("data_path","policy_hz","observation_horizon","horizon",
+                "camera","sampling_protocol","action_representation",
+                "split_manifest","episode_id","success_only","seed","val_ratio"):
+        assert old_dict["task"]["dataset"][key]==new_dict["task"]["dataset"][key]
+    assert old_dict["multi_run"]["run_dir"]!=new_dict["multi_run"]["run_dir"]
+
+    # After normalizing the explicitly allowed experiment identity, output
+    # directory, logging tag and observation protocol differences, the complete
+    # configurations must remain identical.
+    normalized_new=dict(new_dict)
+    normalized_new["name"]=old_dict["name"]
+    normalized_new["exp_name"]=old_dict["exp_name"]
+    normalized_new["logging"]=old_dict["logging"]
+    normalized_new["multi_run"]=old_dict["multi_run"]
+    normalized_new["task"]=dict(new_dict["task"])
+    normalized_new["task"]["dataset"]=dict(new_dict["task"]["dataset"])
+    normalized_new["task"]["dataset"]["observation_representation"]=(
+        old_dict["task"]["dataset"]["observation_representation"])
+    normalized_new["contactbench_contract"]=dict(
+        new_dict["contactbench_contract"])
+    normalized_new["contactbench_contract"]["observation_representation"]=(
+        old_dict["contactbench_contract"]["observation_representation"])
+    assert normalized_new==old_dict
