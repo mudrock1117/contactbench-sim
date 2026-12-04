@@ -63,7 +63,7 @@ def _short_runtime(*, drive_torque=0.0):
         _initial_tool_xy=np.array([0.0, 0.0]),
         geometry=SimpleNamespace(table_z_m=0.0),
         _release_tcp=None, _release_timestamp=None, _still_since=None,
-        _geometry_report=None, events=[],
+        _probe_preconditions=None, _geometry_report=None, events=[],
         rig=SimpleNamespace(
             fps=60.0, gel_sensors={},
             model=SimpleNamespace(body_label=[])),
