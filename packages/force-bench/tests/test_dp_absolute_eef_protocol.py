@@ -180,3 +180,23 @@ def test_official_executable_slice_selects_indices_one_through_eight():
         prediction, n_obs_steps=2, n_action_steps=8)
     assert executable.shape == (1, 8, 10)
     np.testing.assert_array_equal(executable, prediction[:, 1:9])
+
+
+
+def test_official_evaluator_uses_full_action_prediction_not_executable_action():
+    from force_bench.dp.diagnostics import (
+        official_executable_slice, official_prediction_sequence)
+
+    full = np.arange(16 * 10, dtype=np.float32).reshape(1, 16, 10)
+    executable = full[:, 1:9].copy()
+    result = {"action_pred": full, "action": executable}
+
+    selected = official_prediction_sequence(result)
+    assert selected.shape == (1, 16, 10)
+    sliced = official_executable_slice(
+        selected, n_obs_steps=2, n_action_steps=8)
+    np.testing.assert_array_equal(sliced, executable)
+
+    # An action-only result is already sliced and must never be sliced again.
+    with pytest.raises(KeyError, match="full-horizon 'action_pred'"):
+        official_prediction_sequence({"action": executable})
