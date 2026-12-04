@@ -94,7 +94,8 @@ def _allen_runtime_report(runtime, timestamp, evaluation_context="partial"):
         rows,in_hand=runtime.in_hand,contact_free_N=th.contact_free_N,
         head_top_z_m=runtime.head_top_z_m,
         stop_speed_m_s=th.stop_speed_m_s,
-        stop_duration_s=th.stop_duration_s,fps=runtime.rig.fps)
+        stop_duration_s=th.stop_duration_s,fps=runtime.rig.fps,
+        release_finger_dof_m=th.release_finger_dof_m)
     checks={}
     unsupported=list(events["unsupported"])
     not_applicable=[]
@@ -401,6 +402,7 @@ def _allen_runtime_report(runtime, timestamp, evaluation_context="partial"):
                 None if runtime.policy_end_state is None
                 else runtime.policy_end_state.screw_head_rise_m)},
         "probe_result":list(runtime._probe_windows),
+        "probe_preconditions":runtime._probe_preconditions,
         "probe_end_state":(
             None if not runtime.history else {
                 "timestamp":runtime.history[-1].timestamp,
