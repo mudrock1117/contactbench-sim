@@ -43,7 +43,8 @@ def _first_stable(mask, frames):
 def detect_allen_key_events(rows, *, in_hand, contact_free_N,
                             head_top_z_m, stop_speed_m_s,
                             stop_duration_s, fps,
-                            release_finger_dof_m=0.039):
+                            release_finger_dof_m=0.039,
+                            tool_stop_speed_m_s=0.002):
     """Identify evaluator windows using only measured physical history.
 
     Three consecutive frames debounce contact events (50 ms at 60 Hz).  This
@@ -87,7 +88,8 @@ def detect_allen_key_events(rows, *, in_hand, contact_free_N,
     still_frames=max(2,int(round(float(stop_duration_s)*float(fps))))
     stable=np.asarray([
         row.robot_max_link_speed_m_s<float(stop_speed_m_s)
-        and row.tool_linear_speed_m_s<0.002 for row in rows],bool)
+        and row.tool_linear_speed_m_s<float(tool_stop_speed_m_s)
+        for row in rows],bool)
     local=(None if release is None else
            _first_stable(stable[release:],still_frames))
     placed_still=(release+local
