@@ -35,6 +35,7 @@ class AllenKeyPolicyThresholds:
     stop_speed_m_s: float
     stop_duration_s: float
     release_finger_dof_m: float = 0.039
+    tool_stop_speed_m_s: float = 0.002
     velocity_max_m_s: float = 2.5
 
 
@@ -364,10 +365,12 @@ class AllenKeyPolicyRuntime:
         if self._release_timestamp is None:
             self._still_since = None
         else:
+            stopped = (
+                max_arm_speed < th.stop_speed_m_s
+                and tool_speed < th.tool_stop_speed_m_s)
             self._still_since = (
-                float(timestamp) if max_arm_speed < th.stop_speed_m_s
-                and self._still_since is None else
-                self._still_since if max_arm_speed < th.stop_speed_m_s else None)
+                float(timestamp) if stopped and self._still_since is None else
+                self._still_since if stopped else None)
         if self._probe_active is not None:
             move = abs(np.degrees(q - self._probe_start_angle))
             self._probe_max_move_deg = max(self._probe_max_move_deg, move)
@@ -499,10 +502,49 @@ class AllenKeyPolicyRuntime:
                 retreat is not None and retreat >= th.retreat_min_m),
             "robot_still": bool(
                 still is not None and still >= th.stop_duration_s),
+            "tool_still": bool(
+                latest_available
+                and latest.tool_linear_speed_m_s < th.tool_stop_speed_m_s),
         }
         failed = [name for name, passed in checks.items() if not passed]
+        detail = {
+            "latest_available": {
+                "pass": checks["latest_available"],
+                "status": "measured" if latest_available else "not_measured"},
+            "release_event_available": {
+                "pass": checks["release_event_available"],
+                "status": "measured" if release_available else "not_measured"},
+            "key_screw_contact_free": {
+                "pass": checks["key_screw_contact_free"],
+                "value": None if latest is None else latest.key_screw_force_N,
+                "threshold": th.contact_free_N, "unit": "N"},
+            "robot_key_contact_free": {
+                "pass": checks["robot_key_contact_free"],
+                "value": None if latest is None else latest.robot_key_force_N,
+                "threshold": th.contact_free_N, "unit": "N"},
+            "robot_screw_contact_free": {
+                "pass": checks["robot_screw_contact_free"],
+                "value": None if latest is None else latest.robot_screw_force_N,
+                "threshold": th.contact_free_N, "unit": "N"},
+            "retreat_complete": {
+                "pass": checks["retreat_complete"], "value": retreat,
+                "threshold": th.retreat_min_m, "unit": "m"},
+            "robot_still": {
+                "pass": checks["robot_still"], "value": still,
+                "threshold": th.stop_duration_s, "unit": "s"},
+            "tool_still": {
+                "pass": checks["tool_still"],
+                "value": (None if latest is None
+                          else latest.tool_linear_speed_m_s),
+                "threshold": th.tool_stop_speed_m_s, "unit": "m/s"},
+        }
+        for item in detail.values():
+            item.setdefault(
+                "status", "measured" if item.get("value") is not None
+                or "value" not in item else "not_measured")
         report = {
             **checks,
+            "precondition_checks": detail,
             "release_timestamp": self._release_timestamp,
             "release_tcp_world": (
                 None if self._release_tcp is None
@@ -534,6 +576,7 @@ class AllenKeyPolicyRuntime:
                 else latest.robot_max_link_speed_m_s),
             "tool_linear_speed_m_s": (
                 None if latest is None else latest.tool_linear_speed_m_s),
+            "tool_stop_speed_m_s": th.tool_stop_speed_m_s,
             "still_since": self._still_since,
             "still_duration_s": still,
             "stop_duration_s": th.stop_duration_s,
