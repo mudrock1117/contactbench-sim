@@ -50,6 +50,11 @@ def _short_runtime(*, drive_torque=0.0):
         stop_speed_m_s=0.005,
         stop_duration_s=0.4,
         retreat_min_m=0.03,
+        # This fixture models the legacy/bare per-finger joint coordinate.
+        # F4's GelSight task overrides this with its mounted F_OPEN_DOF
+        # reference; the common tool-stop threshold remains 2 mm/s.
+        release_finger_dof_m=0.039,
+        tool_stop_speed_m_s=0.002,
     )
     runtime = SimpleNamespace(
         history=[row], thresholds=thresholds, in_hand=True,
