@@ -1176,7 +1176,11 @@ def run(mode: str):
             probe_max_rotation_deg=1.0,
             retreat_min_m=0.050,
             stop_speed_m_s=0.005,
-            stop_duration_s=T_STILL_SETTLE),
+            stop_duration_s=T_STILL_SETTLE,
+            # Expert release uses the mounted task joint coordinate.  With
+            # GelSight, each DOF includes finger_offset(); the original 1 mm
+            # release tolerance remains unchanged.
+            release_finger_dof_m=max(0.0, F_OPEN_DOF - 1.0 * MM)),
         geometry=policy_geometry)
 
     # ── expert state ────────────────────────────────────────────────────
