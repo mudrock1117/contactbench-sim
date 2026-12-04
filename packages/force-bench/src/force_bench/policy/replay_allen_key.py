@@ -340,6 +340,12 @@ def main(argv=None):
                     writer.root / "allen_key_physics_60hz.npz")
                 env.task_physics.export_evidence(
                     writer.root / "allen_key_policy_evidence.json")
+                writer.summary({
+                    "mode": args.mode,
+                    **counters.as_dict(),
+                    "physics_steps": physics_steps,
+                    "simulated_duration_s": policy_duration,
+                    "evaluation": env.task_physics._evaluation_report})
             raise
         if writer is not None and env.task_physics is not None:
             env.task_physics.export_timeseries(
