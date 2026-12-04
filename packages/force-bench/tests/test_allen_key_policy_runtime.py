@@ -179,3 +179,122 @@ def test_policy_physics_and_strict_qa_are_opt_in():
     assert config.enable_strict_qa is False
     with pytest.raises(ValueError, match="requires task physics"):
         PolicyEnvConfig(enable_strict_qa=True)
+
+def test_probe_preconditions_report_and_can_probe_share_gates():
+    runtime = _mechanism()
+    runtime.latest = SimpleNamespace(
+        timestamp=2.0,
+        tcp_world=np.eye(4),
+        finger_dof_m=(0.01558, 0.01558),
+        key_screw_force_N=0.0,
+        robot_key_force_N=0.0,
+        robot_screw_force_N=0.0,
+        robot_max_link_speed_m_s=0.0,
+        tool_linear_speed_m_s=0.0)
+    runtime.latest.tcp_world[:3, 3] = [0.06, 0.0, 0.0]
+    runtime._release_timestamp = 1.0
+    runtime._release_tcp = np.zeros(3)
+    runtime._still_since = 1.0
+    runtime._probe_preconditions = None
+    report = runtime.probe_preconditions_report()
+    assert report["can_probe"] is True
+    assert runtime.can_probe() is True
+    assert report["actual_gripper_width_m"] == pytest.approx(0.03116)
+    assert report["failed_preconditions"] == []
+
+    runtime.latest.robot_screw_force_N = 0.02
+    report = runtime.probe_preconditions_report()
+    assert report["can_probe"] is False
+    assert runtime.can_probe() is False
+    assert "robot_screw_contact_free" in report["failed_preconditions"]
+
+
+def test_probe_exception_always_clears_external_torque():
+    from force_bench.policy.env import ClosedLoopPolicyEnv
+
+    runtime = SimpleNamespace(
+        thresholds=SimpleNamespace(probe_window_s=1.0, probe_torque_Nm=0.003),
+        thread=SimpleNamespace(probe=0.0),
+        policy_end_timestamp=1.0,
+        _probe_windows=[],
+        _probe_active=None,
+        events=[])
+    runtime.freeze_policy_end = lambda: 1
+    runtime.probe_preconditions_report = lambda: {
+        "can_probe": True, "failed_preconditions": []}
+    def start(name, torque):
+        runtime._probe_active = name
+        runtime.thread.probe = torque
+    runtime.start_probe_window = start
+    runtime.finish_probe_window = lambda: None
+
+    env = ClosedLoopPolicyEnv.__new__(ClosedLoopPolicyEnv)
+    env.task_physics = runtime
+    env.rig = SimpleNamespace(fps=60.0)
+    env._physics_frame = lambda: (_ for _ in ()).throw(
+        RuntimeError("synthetic solver failure"))
+    with pytest.raises(RuntimeError, match="synthetic solver failure"):
+        env.run_post_policy_probe()
+    assert runtime.thread.probe == 0.0
+    assert runtime._probe_active is None
+
+
+def test_evidence_uses_full_60hz_seating_torque_history(tmp_path):
+    runtime = _mechanism()
+    rows = [
+        SimpleNamespace(
+            timestamp=(index + 1) / 60.0,
+            seated=True, inserted=True,
+            drive_torque_Nm=value)
+        for index, value in enumerate((0.020, -0.025, 0.021))]
+    runtime.history = rows
+    runtime.main_history = lambda: list(rows)
+    runtime.policy_end_history_index = len(rows)
+    runtime.policy_end_timestamp = rows[-1].timestamp
+    runtime._probe_windows = []
+    runtime._probe_preconditions = {"can_probe": False}
+    runtime._geometry_report = None
+    runtime._evaluation_report = None
+    path = tmp_path / "evidence.json"
+    runtime.export_evidence(path)
+    import json
+    evidence = json.loads(path.read_text())
+    seating = evidence["seating_torque"]
+    assert seating["sample_count"] == 3
+    assert seating["peak_abs_Nm"] == pytest.approx(0.025)
+    assert seating["peak_signed_Nm"] == pytest.approx(-0.025)
+    assert seating["peak_timestamp"] == pytest.approx(2 / 60)
+    assert seating["threshold_Nm"] == pytest.approx(0.024)
+
+def test_failed_probe_preconditions_keep_main_evaluation_available():
+    from force_bench.policy.env import ClosedLoopPolicyEnv
+
+    runtime = SimpleNamespace(
+        _evaluation_report=None,
+        _probe_windows=[],
+        policy_end_timestamp=1.0,
+        events=[],
+        thread=SimpleNamespace(probe=0.0))
+    runtime.freeze_policy_end = lambda: 1
+    runtime.probe_preconditions_report = lambda: {
+        "can_probe": False,
+        "failed_preconditions": ["release_event_available"]}
+    env = ClosedLoopPolicyEnv.__new__(ClosedLoopPolicyEnv)
+    env.task_physics = runtime
+    env.config = SimpleNamespace(enable_strict_qa=False)
+    env.scene = object()
+    env.rig = SimpleNamespace(policy_physics=None)
+    env.t = 1.0
+    env.evaluator = lambda scene, rig, timestamp: {
+        "status": "unvalidated",
+        "success": None,
+        "strict_success": None,
+        "physical_success": False,
+        "reason": "probe evidence unavailable"}
+    env.episode_path = None
+    report = env.evaluate(
+        run_post_policy_probe=True, evaluation_context="final")
+    assert report["strict_success"] is None
+    assert runtime._evaluation_report is report
+    assert runtime.events[-1]["event"] == "post_policy_probe_skipped"
+
