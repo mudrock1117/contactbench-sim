@@ -150,9 +150,8 @@ def test_teacher_forced_window_uses_dataset_action_encoding(representation):
         source_t, ticks[1:9], protocol=CAUSAL_PROTOCOL)
     anchor_index = int(causal_indices(
         source_t, [ticks[1]], protocol=CAUSAL_PROTOCOL)[0])
-    anchor = _pose((
-        0.35 + anchor_index * 0.0, -0.02, 0.18),
-        anchor_index * 0.003)
+    anchor = _pose_matrix(
+        episode["action_anchor_tcp_pose_world_xyzw"][anchor_index])
     expected = np.stack([
         encode_eef_action(
             representation,
