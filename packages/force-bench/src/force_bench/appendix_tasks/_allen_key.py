@@ -1154,6 +1154,11 @@ def run(mode: str):
         key_center_mass_local=np.asarray(h["key_raw"].center_mass, float),
         screw_xy=SCREW_XY, head_top_z_m=Z0 + HEAD_TOP_Z,
         block_yaw_rad=BLOCK_YAW, key_weight_N=weight, in_hand=in_hand,
+        return_reference_world=(
+            np.asarray(h["T_K0"][:3, 3], float) if in_hand else None),
+        return_reference_source=(
+            "nominal_table_pose_T_K0" if in_hand
+            else "first_measured_tool_pose"),
         finger_ke_base=finger_ke_base,
         finger_ke_scale=seat_finger_ke_scale,
         notify_flag=seat_notify_flag,
