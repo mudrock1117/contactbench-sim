@@ -12,7 +12,8 @@ from force_bench.data.timebase import causal_indices
 from force_bench.robot.eef_action import relative_eef_history
 from .official_contract import encode_eef_action
 from .diagnostics import (
-    action_error, official_executable_slice, predict_with_seed, tensor_summary)
+    action_error, official_executable_slice, official_prediction_sequence,
+    predict_with_seed, tensor_summary)
 from .official import validate_checkpoint_contract, workspace_from_yaml
 from .official_dataset import _pose_matrix, instantiate_evaluation_dataset
 
@@ -122,11 +123,16 @@ def main(argv=None):
         observation={
             "wrist_rgb":torch.from_numpy(sample["rgb"]).float().unsqueeze(0).to(args.device)/255.0,
             "agent_pos":torch.from_numpy(sample["agent"]).unsqueeze(0).to(args.device)}
-        raw_prediction=predict_with_seed(
-            policy,observation,args.seed+window_number)["action"]
-        if raw_prediction.ndim != 3 or raw_prediction.shape[0] != 1:
+        prediction_result=predict_with_seed(
+            policy,observation,args.seed+window_number)
+        raw_prediction=official_prediction_sequence(prediction_result)
+        expected_horizon=int(workspace.cfg.horizon)
+        expected_action_dim=int(workspace.cfg.shape_meta.action.shape[0])
+        if tuple(raw_prediction.shape) != (
+                1,expected_horizon,expected_action_dim):
             raise ValueError(
-                "official policy prediction must have shape [1,horizon,action_dim], "
+                "official full-horizon action_pred must have shape "
+                f"(1,{expected_horizon},{expected_action_dim}), "
                 f"got {tuple(raw_prediction.shape)}")
         prediction=official_executable_slice(
             raw_prediction.detach().cpu().numpy(),
