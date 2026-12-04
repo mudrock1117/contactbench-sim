@@ -95,6 +95,7 @@ def test_teacher_forced_window_uses_dataset_action_encoding(representation):
 
     from force_bench.data.timebase import CAUSAL_PROTOCOL, causal_indices
     from force_bench.dp.evaluate_official_trajectory import _window
+    from force_bench.dp.official_dataset import _pose_matrix
 
     class Episode:
         def __init__(self):
@@ -156,10 +157,8 @@ def test_teacher_forced_window_uses_dataset_action_encoding(representation):
         encode_eef_action(
             representation,
             anchor_world=anchor,
-            target_world=__import__(
-                "force_bench.dp.official_dataset",
-                fromlist=["_pose_matrix"])._pose_matrix(
-                    episode["action_tcp_target_world_xyzw"][index]),
+            target_world=_pose_matrix(
+                episode["action_tcp_target_world_xyzw"][index]),
             gripper_width_m=episode["action_gripper_width_m"][index])
         for index in expected_indices
     ]).astype(np.float32)
