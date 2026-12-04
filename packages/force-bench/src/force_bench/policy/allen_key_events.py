@@ -42,7 +42,8 @@ def _first_stable(mask, frames):
 
 def detect_allen_key_events(rows, *, in_hand, contact_free_N,
                             head_top_z_m, stop_speed_m_s,
-                            stop_duration_s, fps):
+                            stop_duration_s, fps,
+                            release_finger_dof_m=0.039):
     """Identify evaluator windows using only measured physical history.
 
     Three consecutive frames debounce contact events (50 ms at 60 Hz).  This
@@ -65,7 +66,8 @@ def detect_allen_key_events(rows, *, in_hand, contact_free_N,
     if grasp is not None:
         fingers=np.asarray([row.finger_dof_m for row in rows],float)
         candidates=np.flatnonzero(
-            (np.arange(len(rows))>grasp)&(np.min(fingers,axis=1)>=0.039))
+            (np.arange(len(rows))>grasp)
+            &(np.min(fingers,axis=1)>=float(release_finger_dof_m)))
         release=int(candidates[0]) if len(candidates) else None
     first_air=_first_stable(table<0.01,stable_frames)
     last_inserted=(int(np.flatnonzero(inserted)[-1])
@@ -83,12 +85,13 @@ def detect_allen_key_events(rows, *, in_hand, contact_free_N,
         if local is not None:
             final_extract=extract_tail+local
     still_frames=max(2,int(round(float(stop_duration_s)*float(fps))))
-    release_search=0 if release is None else release
     stable=np.asarray([
         row.robot_max_link_speed_m_s<float(stop_speed_m_s)
         and row.tool_linear_speed_m_s<0.002 for row in rows],bool)
-    local=_first_stable(stable[release_search:],still_frames)
-    placed_still=(release_search+local if local is not None else None)
+    local=(None if release is None else
+           _first_stable(stable[release:],still_frames))
+    placed_still=(release+local
+                  if release is not None and local is not None else None)
     held_stop=release if release is not None else len(rows)
     held=(np.arange(len(rows))>=(
         grasp if grasp is not None else len(rows)))&(np.arange(len(rows))<held_stop)
@@ -122,7 +125,9 @@ def detect_allen_key_events(rows, *, in_hand, contact_free_N,
             note="sustained contact-free clearance above the moving screw head"),
         "tool_release":_event(
             rows,release,"measured" if release is not None else "not_measured",
-            finger_width_threshold_m=0.078),
+            finger_dof_threshold_m=float(release_finger_dof_m),
+            gripper_width_threshold_m=2.0*float(release_finger_dof_m),
+            coordinate="mounted task per-finger joint DOF"),
         "placed_and_still_start":_event(
             rows,placed_still,"measured" if placed_still is not None else
             "not_measured",consecutive_frames=still_frames)}
