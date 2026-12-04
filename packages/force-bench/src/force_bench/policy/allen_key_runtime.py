@@ -34,6 +34,7 @@ class AllenKeyPolicyThresholds:
     retreat_min_m: float
     stop_speed_m_s: float
     stop_duration_s: float
+    release_finger_dof_m: float = 0.039
     velocity_max_m_s: float = 2.5
 
 
@@ -150,7 +151,9 @@ class AllenKeyPolicyRuntime:
         self._probe_start_angle = None
         self._probe_max_move_deg = 0.0
         self._probe_complete = False
+        self._probe_preconditions = None
         self._geometry_report = None
+        self._evaluation_report = None
         self._probe_geometry_report = None
         self.evaluation_context = "partial"
         self.policy_end_history_index = None
@@ -345,15 +348,26 @@ class AllenKeyPolicyRuntime:
                 (tool[:3, :3] @ self.key_center_mass_local + tool[:3, 3])[2])
         self._had_bilateral_grasp |= padL > 0.5 and padR > 0.5
         fingers = joint_q[7:9]
-        released = bool(self._had_bilateral_grasp
-                        and np.min(fingers) >= 0.039)
+        released = bool(
+            self._had_bilateral_grasp
+            and np.min(fingers) >= th.release_finger_dof_m)
         if released and self._release_timestamp is None:
             self._release_timestamp = float(timestamp)
             self._release_tcp = tcp[:3, 3].copy()
-        self._still_since = (
-            float(timestamp) if max_arm_speed < th.stop_speed_m_s
-            and self._still_since is None else
-            self._still_since if max_arm_speed < th.stop_speed_m_s else None)
+            self._still_since = None
+            self.events.append({
+                "event": "tool_release",
+                "timestamp": float(timestamp),
+                "finger_dof_m": np.asarray(fingers, float).tolist(),
+                "gripper_width_m": float(np.sum(fingers)),
+                "release_finger_dof_m": th.release_finger_dof_m})
+        if self._release_timestamp is None:
+            self._still_since = None
+        else:
+            self._still_since = (
+                float(timestamp) if max_arm_speed < th.stop_speed_m_s
+                and self._still_since is None else
+                self._still_since if max_arm_speed < th.stop_speed_m_s else None)
         if self._probe_active is not None:
             move = abs(np.degrees(q - self._probe_start_angle))
             self._probe_max_move_deg = max(self._probe_max_move_deg, move)
@@ -456,19 +470,82 @@ class AllenKeyPolicyRuntime:
                 "gel_probe_crosscheck: same-frame finite solver-force evidence unavailable")
         return checks,unsupported,[]
 
-    def can_probe(self):
-        if self.latest is None or self._release_tcp is None:
-            return False
+    def probe_preconditions_report(self):
+        """Return the exact measured gates used by :meth:`can_probe`."""
         th = self.thresholds
-        retreat = np.linalg.norm(
-            self.latest.tcp_world[:3, 3] - self._release_tcp)
-        still = (0.0 if self._still_since is None
-                 else self.latest.timestamp - self._still_since)
-        return bool(
-            self.latest.key_screw_force_N < th.contact_free_N
-            and self.latest.robot_key_force_N < th.contact_free_N
-            and self.latest.robot_screw_force_N < th.contact_free_N
-            and retreat >= th.retreat_min_m and still >= th.stop_duration_s)
+        latest = self.latest
+        latest_available = latest is not None
+        release_available = self._release_tcp is not None
+        retreat = (None if not (latest_available and release_available) else
+                   float(np.linalg.norm(
+                       latest.tcp_world[:3, 3] - self._release_tcp)))
+        still = (None if latest is None or self._still_since is None else
+                 float(latest.timestamp - self._still_since))
+        fingers = (None if latest is None else
+                   np.asarray(latest.finger_dof_m, float))
+        checks = {
+            "latest_available": latest_available,
+            "release_event_available": release_available,
+            "key_screw_contact_free": bool(
+                latest_available
+                and latest.key_screw_force_N < th.contact_free_N),
+            "robot_key_contact_free": bool(
+                latest_available
+                and latest.robot_key_force_N < th.contact_free_N),
+            "robot_screw_contact_free": bool(
+                latest_available
+                and latest.robot_screw_force_N < th.contact_free_N),
+            "retreat_complete": bool(
+                retreat is not None and retreat >= th.retreat_min_m),
+            "robot_still": bool(
+                still is not None and still >= th.stop_duration_s),
+        }
+        failed = [name for name, passed in checks.items() if not passed]
+        report = {
+            **checks,
+            "release_timestamp": self._release_timestamp,
+            "release_tcp_world": (
+                None if self._release_tcp is None
+                else np.asarray(self._release_tcp, float).tolist()),
+            "current_tcp_world": (
+                None if latest is None
+                else latest.tcp_world[:3, 3].tolist()),
+            "actual_finger_dof_m": (
+                None if fingers is None else fingers.tolist()),
+            "actual_gripper_width_m": (
+                None if fingers is None else float(fingers.sum())),
+            "release_width_reference": (
+                "per-finger joint DOF in the mounted task coordinate; "
+                "Allen-key F_OPEN_DOF minus the original 1 mm tolerance"),
+            "release_finger_dof_threshold_m": th.release_finger_dof_m,
+            "release_gripper_width_threshold_m":
+                2.0 * th.release_finger_dof_m,
+            "key_screw_force_N": (
+                None if latest is None else latest.key_screw_force_N),
+            "robot_key_force_N": (
+                None if latest is None else latest.robot_key_force_N),
+            "robot_screw_force_N": (
+                None if latest is None else latest.robot_screw_force_N),
+            "contact_free_threshold_N": th.contact_free_N,
+            "retreat_distance_m": retreat,
+            "retreat_min_m": th.retreat_min_m,
+            "robot_max_link_speed_m_s": (
+                None if latest is None
+                else latest.robot_max_link_speed_m_s),
+            "tool_linear_speed_m_s": (
+                None if latest is None else latest.tool_linear_speed_m_s),
+            "still_since": self._still_since,
+            "still_duration_s": still,
+            "stop_duration_s": th.stop_duration_s,
+            "failed_preconditions": failed,
+            "unsupported_preconditions": [],
+            "can_probe": not failed,
+        }
+        self._probe_preconditions = report
+        return report
+
+    def can_probe(self):
+        return bool(self.probe_preconditions_report()["can_probe"])
 
     def start_probe_window(self, name, torque):
         if not self.can_probe():
@@ -551,10 +628,74 @@ class AllenKeyPolicyRuntime:
             "probe_frames_excluded":int(len(self.history)-end)}
         return self._geometry_report
 
+    def export_timeseries(self, path):
+        """Save compact 60 Hz physical evidence with a frozen probe boundary."""
+        rows = list(self.history)
+        path = Path(path)
+        if not rows:
+            raise RuntimeError("no physical history to export")
+        np.savez_compressed(
+            path,
+            timestamp=np.asarray([r.timestamp for r in rows], np.float64),
+            screw_angle_rad=np.asarray(
+                [r.screw_angle_rad for r in rows], np.float64),
+            screw_head_rise_m=np.asarray(
+                [r.screw_head_rise_m for r in rows], np.float64),
+            seated=np.asarray([r.seated for r in rows], bool),
+            inserted=np.asarray([r.inserted for r in rows], bool),
+            drive_torque_Nm=np.asarray(
+                [r.drive_torque_Nm for r in rows], np.float64),
+            pad_forces_N=np.asarray(
+                [r.pad_forces_N for r in rows], np.float64),
+            key_screw_force_N=np.asarray(
+                [r.key_screw_force_N for r in rows], np.float64),
+            robot_screw_force_N=np.asarray(
+                [r.robot_screw_force_N for r in rows], np.float64),
+            robot_key_force_N=np.asarray(
+                [r.robot_key_force_N for r in rows], np.float64),
+            key_table_force_N=np.asarray(
+                [r.key_table_force_N for r in rows], np.float64),
+            key_table_vertical_N=np.asarray(
+                [r.key_table_vertical_N for r in rows], np.float64),
+            key_block_force_N=np.asarray(
+                [r.key_block_force_N for r in rows], np.float64),
+            key_end_world=np.asarray(
+                [r.key_end_world for r in rows], np.float64),
+            tool_com_z_m=np.asarray(
+                [r.tool_com_z_m for r in rows], np.float64),
+            tool_linear_speed_m_s=np.asarray(
+                [r.tool_linear_speed_m_s for r in rows], np.float64),
+            robot_max_link_speed_m_s=np.asarray(
+                [r.robot_max_link_speed_m_s for r in rows], np.float64),
+            finger_dof_m=np.asarray(
+                [r.finger_dof_m for r in rows], np.float64),
+            tcp_world=np.asarray([r.tcp_world for r in rows], np.float64),
+            policy_end_history_index=np.int64(
+                len(rows) if self.policy_end_history_index is None
+                else self.policy_end_history_index),
+            policy_end_timestamp=np.float64(
+                np.nan if self.policy_end_timestamp is None
+                else self.policy_end_timestamp))
+
     def export_evidence(self, path):
+        main = self.main_history()
+        seated = np.asarray(
+            [row.seated and row.inserted for row in main], bool)
+        torque = np.asarray(
+            [row.drive_torque_Nm for row in main], np.float64)
+        if seated.any():
+            indices = np.flatnonzero(seated)
+            local = int(np.argmax(np.abs(torque[seated])))
+            peak_index = int(indices[local])
+            peak_signed = float(torque[peak_index])
+            peak_abs = abs(peak_signed)
+            peak_time = float(main[peak_index].timestamp)
+        else:
+            peak_signed = peak_abs = peak_time = None
         payload = {
             "events": self.events,
             "probe_windows": self._probe_windows,
+            "probe_preconditions": self._probe_preconditions,
             "frames": len(self.history),
             "policy_frames": (len(self.history)
                 if self.policy_end_history_index is None
@@ -563,5 +704,17 @@ class AllenKeyPolicyRuntime:
                 else len(self.history)-self.policy_end_history_index),
             "policy_end_timestamp": self.policy_end_timestamp,
             "geometry_checks": self._geometry_report,
+            "seating_torque": {
+                "window": "main policy frames where seated and inserted",
+                "sample_count": int(seated.sum()),
+                "mask_indices": np.flatnonzero(seated).tolist(),
+                "peak_signed_Nm": peak_signed,
+                "peak_abs_Nm": peak_abs,
+                "peak_timestamp": peak_time,
+                "threshold_Nm": self.thresholds.drive_torque_min_Nm,
+            },
+            "evaluation_report": self._evaluation_report,
         }
-        Path(path).write_text(json.dumps(payload, indent=2, allow_nan=False))
+        Path(path).write_text(
+            json.dumps(payload, indent=2, allow_nan=False),
+            encoding="utf-8")
