@@ -465,29 +465,39 @@ class ClosedLoopPolicyEnv:
         return result
 
     def run_post_policy_probe(self):
-        """Run the original two-way screw probe after policy execution only.
+        """Run the original two-way probe after verified physical release.
 
-        Probe frames advance real physics but are excluded from policy step
-        counts and never enter policy observations or action selection.
+        A failed precondition is a measured/unsupported QA result, not a
+        simulator exception. Unexpected probe failures still propagate, while
+        the external torque is unconditionally cleared.
         """
         runtime = self.task_physics
         if runtime is None:
             raise RuntimeError("task physics is disabled")
-        if not runtime.can_probe():
-            raise RuntimeError("post-policy probe preconditions are not met")
         runtime.freeze_policy_end()
+        preconditions = runtime.probe_preconditions_report()
+        if not preconditions["can_probe"]:
+            runtime.events.append({
+                "event": "post_policy_probe_skipped",
+                "timestamp": runtime.policy_end_timestamp,
+                "failed_preconditions":
+                    list(preconditions["failed_preconditions"])})
+            return tuple()
         frames = int(round(runtime.thresholds.probe_window_s * self.rig.fps))
-        for name, torque in (
-                ("loosen_way", -runtime.thresholds.probe_torque_Nm),
-                ("tighten_way", runtime.thresholds.probe_torque_Nm)):
-            runtime.start_probe_window(name, torque)
-            for _ in range(frames):
+        try:
+            for name, torque in (
+                    ("loosen_way", -runtime.thresholds.probe_torque_Nm),
+                    ("tighten_way", runtime.thresholds.probe_torque_Nm)):
+                runtime.start_probe_window(name, torque)
+                for _ in range(frames):
+                    self._physics_frame()
+                runtime.finish_probe_window()
+            for _ in range(int(round(0.3 * self.rig.fps))):
                 self._physics_frame()
-            runtime.finish_probe_window()
-        runtime.thread.probe = 0.0
-        for _ in range(int(round(0.3 * self.rig.fps))):
-            self._physics_frame()
-        return tuple(runtime._probe_windows)
+            return tuple(runtime._probe_windows)
+        finally:
+            runtime.thread.probe = 0.0
+            runtime._probe_active = None
 
     def evaluate(self, *, run_post_policy_probe=False, run_geometry_qa=False,
                  evaluation_context="final"):
@@ -504,6 +514,7 @@ class ClosedLoopPolicyEnv:
             bool(run_geometry_qa) or strict_requested)
         if self.task_physics is not None:
             self.task_physics.freeze_policy_end()
+            self.task_physics.probe_preconditions_report()
         if run_post_policy_probe:
             self.run_post_policy_probe()
         if run_geometry_qa:
@@ -511,6 +522,8 @@ class ClosedLoopPolicyEnv:
                 raise RuntimeError("task physics is disabled")
             self.task_physics.geometry_checks()
         report = self._run_evaluator(evaluation_context)
+        if self.task_physics is not None:
+            self.task_physics._evaluation_report = report
         path = getattr(self, "episode_path", None)
         if path is not None:
             atomic_json(Path(path) / "policy_evaluation.json", report)
