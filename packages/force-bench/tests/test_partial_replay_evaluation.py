@@ -85,8 +85,35 @@ def test_short_replay_unmeasured_metrics_are_null_and_strict_json():
     assert released["robot_contact_after_release_max_N"] is None
     assert released["robot_contact_after_release_status"] == "not_measured"
     assert report["strict_success"] is None
+    assert report["evaluation_context"] == "partial"
+    assert report["evaluation_finalized"] is False
+    assert report["task_complete"] is False
+    # A partial report must preserve already measured failures for diagnosis,
+    # while refusing to turn unfinished task goals into a final verdict.
+    assert report["classified_final_strict_success"] is False
+    assert "turned_by_the_tool_in_hand" in report["failed_checks"]
+    assert "no_cam_out" in report["failed_checks"]
     validate_evaluation_report(report)
     json.dumps(report, allow_nan=False)
+
+
+def test_final_evaluation_preserves_measured_failure_verdict():
+    report = _allen_runtime_report(
+        _short_runtime(), 1 / 60, evaluation_context="final")
+    assert report["evaluation_context"] == "final"
+    assert report["evaluation_finalized"] is True
+    assert report["task_complete"] is False
+    assert report["strict_success"] is False
+    assert report["classified_final_strict_success"] is False
+    assert "turned_by_the_tool_in_hand" in report["failed_checks"]
+    validate_evaluation_report(report)
+    json.dumps(report, allow_nan=False)
+
+
+def test_invalid_evaluation_context_is_rejected():
+    with pytest.raises(ValueError, match="partial or final"):
+        _allen_runtime_report(
+            _short_runtime(), 1 / 60, evaluation_context="diagnostic")
 
 
 def test_real_nonfinite_physical_metrics_report_exact_paths():
