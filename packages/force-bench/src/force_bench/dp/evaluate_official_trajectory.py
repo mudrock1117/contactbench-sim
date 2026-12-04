@@ -11,7 +11,8 @@ import torch
 from force_bench.data.timebase import causal_indices
 from force_bench.robot.eef_action import relative_eef_history
 from .official_contract import encode_eef_action
-from .diagnostics import (\n    action_error, official_executable_slice, predict_with_seed, tensor_summary)
+from .diagnostics import (
+    action_error, official_executable_slice, predict_with_seed, tensor_summary)
 from .official import validate_checkpoint_contract, workspace_from_yaml
 from .official_dataset import _pose_matrix, instantiate_evaluation_dataset
 
