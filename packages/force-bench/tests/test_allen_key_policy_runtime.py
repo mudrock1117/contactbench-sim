@@ -201,7 +201,16 @@ def test_probe_preconditions_report_and_can_probe_share_gates():
     assert runtime.can_probe() is True
     assert report["actual_gripper_width_m"] == pytest.approx(0.03116)
     assert report["failed_preconditions"] == []
+    assert report["precondition_checks"]["retreat_complete"] == {
+        "pass": True, "value": pytest.approx(0.06),
+        "threshold": pytest.approx(0.05), "unit": "m",
+        "status": "measured"}
 
+    runtime.latest.tool_linear_speed_m_s = 0.003
+    report = runtime.probe_preconditions_report()
+    assert report["can_probe"] is False
+    assert "tool_still" in report["failed_preconditions"]
+    runtime.latest.tool_linear_speed_m_s = 0.0
     runtime.latest.robot_screw_force_N = 0.02
     report = runtime.probe_preconditions_report()
     assert report["can_probe"] is False
