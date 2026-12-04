@@ -95,7 +95,8 @@ def _allen_runtime_report(runtime, timestamp, evaluation_context="partial"):
         head_top_z_m=runtime.head_top_z_m,
         stop_speed_m_s=th.stop_speed_m_s,
         stop_duration_s=th.stop_duration_s,fps=runtime.rig.fps,
-        release_finger_dof_m=th.release_finger_dof_m)
+        release_finger_dof_m=th.release_finger_dof_m,
+        tool_stop_speed_m_s=th.tool_stop_speed_m_s)
     checks={}
     unsupported=list(events["unsupported"])
     not_applicable=[]
