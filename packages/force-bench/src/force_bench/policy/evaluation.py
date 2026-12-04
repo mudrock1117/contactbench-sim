@@ -238,33 +238,87 @@ def _allen_runtime_report(runtime, timestamp, evaluation_context="partial"):
     placed=window_mask("placed_and_still")
     release_height=(None if release is None else float(
         (rows[release].key_lowest_z_m-runtime.geometry.table_z_m)/MM))
-    initial_xy=runtime._initial_tool_xy
-    final_xy=rows[-1].tool_world[:2,3]
-    displacement=float(np.linalg.norm(final_xy-initial_xy)/MM)
+    reference=runtime.return_reference_world
+    final_position=rows[-1].tool_world[:3,3]
+    displacement=(None if reference is None else float(
+        np.linalg.norm(final_position[:2]-reference[:2])/MM))
     support=(float(table_z[placed].mean()) if placed.any() else None)
     max_tool_speed=(float(max(row.tool_linear_speed_m_s
                               for row,use in zip(rows,placed) if use))
                     if placed.any() else None)
+    flat=(float(min(row.key_flat_cos for row,use in zip(rows,placed) if use))
+          if placed.any() else None)
+    lowest=(float(min(
+        row.key_lowest_z_m-runtime.geometry.table_z_m
+        for row,use in zip(rows,placed) if use)) if placed.any() else None)
+    block_contact=(float(block[placed].max()) if placed.any() else None)
+    screw_contact=(float(key_screw[placed].max()) if placed.any() else None)
+    return_subconditions={
+        "placement_window":{
+            "pass":True if placed.any() else None,
+            "status":"measured" if placed.any() else "not_measured"},
+        "set_down_height":{
+            "pass":None if release_height is None else release_height<=2.0,
+            "status":"measured" if release_height is not None else "not_measured",
+            "value_mm":release_height,"threshold_max_mm":2.0},
+        "table_support":{
+            "pass":None if support is None else
+                abs(support-runtime.key_weight_N)<0.25*runtime.key_weight_N,
+            "status":"measured" if support is not None else "not_measured",
+            "value_N":support,"reference_N":runtime.key_weight_N,
+            "tolerance_N":0.25*runtime.key_weight_N},
+        "flat_on_table":{
+            "pass":None if flat is None else flat>0.97,
+            "status":"measured" if flat is not None else "not_measured",
+            "value_cos":flat,"threshold_min_cos":0.97},
+        "lowest_point_at_table":{
+            "pass":None if lowest is None else abs(lowest)<0.001,
+            "status":"measured" if lowest is not None else "not_measured",
+            "value_mm":None if lowest is None else lowest/MM,
+            "threshold_abs_max_mm":1.0},
+        "return_distance":{
+            "pass":None if displacement is None else displacement<30.0,
+            "status":"measured" if displacement is not None else "not_measured",
+            "value_mm":displacement,"threshold_max_mm":30.0},
+        "tool_stopped":{
+            "pass":None if max_tool_speed is None else max_tool_speed<0.002,
+            "status":"measured" if max_tool_speed is not None else "not_measured",
+            "value_mm_s":(
+                None if max_tool_speed is None else max_tool_speed/MM),
+            "threshold_max_mm_s":2.0},
+        "block_contact_free":{
+            "pass":None if block_contact is None else block_contact<0.01,
+            "status":"measured" if block_contact is not None else "not_measured",
+            "value_N":block_contact,"threshold_max_N":0.01},
+        "screw_contact_free":{
+            "pass":None if screw_contact is None else screw_contact<0.01,
+            "status":"measured" if screw_contact is not None else "not_measured",
+            "value_N":screw_contact,"threshold_max_N":0.01}}
+    return_values=[
+        item["pass"] for item in return_subconditions.values()]
+    return_pass=(None if any(value is None for value in return_values)
+                 else bool(all(return_values)))
+    failed_return=[
+        name for name,item in return_subconditions.items()
+        if item["pass"] is False]
     checks["key_returned_to_table"]={
-        "pass":bool(placed.any() and release_height is not None
-                    and release_height<=2.0
-                    and abs(support-runtime.key_weight_N)
-                        <0.25*runtime.key_weight_N
-                    and min(row.key_flat_cos for row,use in zip(rows,placed)
-                            if use)>0.97
-                    and abs(min(row.key_lowest_z_m-runtime.geometry.table_z_m
-                                for row,use in zip(rows,placed) if use))<0.001
-                    and displacement<30.0 and max_tool_speed<0.002
-                    and float(block[placed].max())<0.01
-                    and float(key_screw[placed].max())<0.01),
+        "pass":return_pass,
         "set_down_height_mm":release_height,"set_down_max_mm":2.0,
         "table_support_final_N":support,"key_weight_N":runtime.key_weight_N,
         "distance_from_start_mm":displacement,
+        "return_reference_world_m":(
+            None if reference is None else np.asarray(reference,float).tolist()),
+        "return_reference_source":runtime.return_reference_source,
+        "final_tool_position_world_m":final_position.tolist(),
+        "distance_from_reference_mm":displacement,
+        "distance_threshold_mm":30.0,
         "key_speed_final_mm_s":(
-            None if max_tool_speed is None else max_tool_speed/MM)}
-    if not placed.any() or release_height is None:
-        checks["key_returned_to_table"]["pass"]=None
-        unsupported.append("key_returned_to_table: release/stable placement evidence missing")
+            None if max_tool_speed is None else max_tool_speed/MM),
+        "subconditions":return_subconditions,
+        "failed_subconditions":failed_return}
+    if return_pass is None:
+        unsupported.append(
+            "key_returned_to_table: return reference or stable placement evidence missing")
 
     clear=window_mask("post_release_clear")
     retreat=(None if runtime._release_tcp is None else float(np.linalg.norm(
