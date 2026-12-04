@@ -128,9 +128,9 @@ def main(argv=None):
                 "official policy prediction must have shape [1,horizon,action_dim], "
                 f"got {tuple(raw_prediction.shape)}")
         prediction=official_executable_slice(
-            raw_prediction,
+            raw_prediction.detach().cpu().numpy(),
             n_obs_steps=n_obs_steps,
-            n_action_steps=n_action_steps)[0].detach().cpu().numpy()
+            n_action_steps=n_action_steps)[0]
         if prediction.shape != sample["expert"].shape:
             raise ValueError(
                 f"executable prediction shape {prediction.shape} differs from "
