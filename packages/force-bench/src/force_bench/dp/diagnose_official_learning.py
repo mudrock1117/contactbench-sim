@@ -57,6 +57,15 @@ def _normalizer_report(normalizer, sample, field):
     return report
 
 
+def _action_error_report(predicted, expert):
+    result=action_error(predicted,expert)
+    return {
+        "translation_mm":result["translation_mm"].tolist(),
+        "rotation_deg":result["rotation_deg"].tolist(),
+        "gripper_mm":result["gripper_mm"].tolist(),
+        "summary":result["summary"]}
+
+
 def _policy_prediction(policy, observation, seed):
     result=predict_with_seed(policy,observation,seed)
     return result["action"][0].detach().cpu().numpy()
@@ -154,7 +163,7 @@ def main(argv=None):
         for seed in seeds:
             prediction=_policy_prediction(ema or model,observation,seed)
             stochastic.append({"seed":seed,"prediction":prediction.tolist(),
-                               "error":action_error(prediction,expert)})
+                               "error":_action_error_report(prediction,expert)})
         stack=np.stack([np.asarray(row["prediction"]) for row in stochastic])
         windows.append({
             "policy_tick":tick,"dataset_index":dataset_index,
@@ -168,8 +177,8 @@ def main(argv=None):
                 "agent_pos":_summary_delta(
                     dataset_item["obs"]["agent_pos"].numpy(),evaluated["agent"]),
                 "executable_action":_summary_delta(expert,evaluated["expert"])},
-            "model":action_error(model_action,expert),
-            "ema":None if ema_action is None else action_error(ema_action,expert),
+            "model":_action_error_report(model_action,expert),
+            "ema":None if ema_action is None else _action_error_report(ema_action,expert),
             "stochastic":stochastic,
             "prediction_variance":np.var(stack,axis=0).tolist()})
     sample=dataset[_dataset_index(dataset,episode_index,ticks[0])]
