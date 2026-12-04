@@ -85,3 +85,100 @@ def test_absolute_profile_declares_dataset_and_checkpoint_contract():
     assert "sampling_protocol: causal_v2_tolerant" in text
     assert "n_action_steps: 8" in text
     assert "horizon: 16" in text
+
+
+@pytest.mark.parametrize(
+    "representation",
+    (ABSOLUTE_ACTION_REPRESENTATION, RELATIVE_ACTION_REPRESENTATION))
+def test_teacher_forced_window_uses_dataset_action_encoding(representation):
+    from types import SimpleNamespace
+
+    from force_bench.data.timebase import CAUSAL_PROTOCOL, causal_indices
+    from force_bench.dp.evaluate_official_trajectory import _window
+
+    class Episode:
+        def __init__(self):
+            self.path = Path("/synthetic/episode")
+            self.metadata = {"episode_id": "synthetic"}
+            self.values = {
+                "timestamps": np.arange(62, dtype=np.float64) / 60.0,
+                "action_anchor_tcp_pose_world_xyzw": [],
+                "action_tcp_target_world_xyzw": [],
+                "action_anchor_gripper_width_m": np.full(61, 0.04),
+                "action_gripper_width_m": np.linspace(0.01, 0.04, 61),
+            }
+            for index in range(61):
+                angle = index * 0.003
+                q = [0.0, 0.0, np.sin(angle / 2), np.cos(angle / 2)]
+                anchor = [0.35, -0.02, 0.18, *q]
+                target = [
+                    0.35 + index * 1e-4, -0.02 + index * 2e-5,
+                    0.18 + index * 1e-5, *q]
+                self.values["action_anchor_tcp_pose_world_xyzw"].append(anchor)
+                self.values["action_tcp_target_world_xyzw"].append(target)
+
+        def __getitem__(self, key):
+            return self.values[key]
+
+    episode = Episode()
+    ticks = np.arange(12, dtype=np.float64) / 12.0
+
+    class Base:
+        @staticmethod
+        def _causal_images(camera, state_t):
+            return {
+                "frames": np.zeros((2, 240, 320, 3), dtype=np.uint8),
+                "timestamps": np.asarray(state_t),
+                "valid": np.ones(2, dtype=bool),
+            }
+
+    dataset = SimpleNamespace(
+        timing=SimpleNamespace(sampling_protocol=CAUSAL_PROTOCOL),
+        action_representation=representation,
+        camera="wrist",
+        base=Base())
+    item = {
+        "episode": episode,
+        "policy_ticks": ticks,
+        "cameras": {"wrist": object()},
+    }
+
+    sample = _window(dataset, item, 1)
+    source_t = episode["timestamps"][:-1]
+    expected_indices = causal_indices(
+        source_t, ticks[1:9], protocol=CAUSAL_PROTOCOL)
+    anchor_index = int(causal_indices(
+        source_t, [ticks[1]], protocol=CAUSAL_PROTOCOL)[0])
+    anchor = _pose((
+        0.35 + anchor_index * 0.0, -0.02, 0.18),
+        anchor_index * 0.003)
+    expected = np.stack([
+        encode_eef_action(
+            representation,
+            anchor_world=anchor,
+            target_world=__import__(
+                "force_bench.dp.official_dataset",
+                fromlist=["_pose_matrix"])._pose_matrix(
+                    episode["action_tcp_target_world_xyzw"][index]),
+            gripper_width_m=episode["action_gripper_width_m"][index])
+        for index in expected_indices
+    ]).astype(np.float32)
+
+    assert sample["expert"].shape == (8, 10)
+    assert sample["expert"].dtype == np.float32
+    assert np.isfinite(sample["expert"]).all()
+    np.testing.assert_array_equal(sample["source_indices"], expected_indices)
+    np.testing.assert_allclose(sample["expert"], expected, atol=1e-6)
+    np.testing.assert_allclose(
+        sample["expert"][:, 9],
+        episode["action_gripper_width_m"][expected_indices], atol=1e-7)
+
+
+def test_official_executable_slice_selects_indices_one_through_eight():
+    from force_bench.dp.diagnostics import official_executable_slice
+
+    prediction = np.arange(16 * 10, dtype=np.float32).reshape(1, 16, 10)
+    executable = official_executable_slice(
+        prediction, n_obs_steps=2, n_action_steps=8)
+    assert executable.shape == (1, 8, 10)
+    np.testing.assert_array_equal(executable, prediction[:, 1:9])
