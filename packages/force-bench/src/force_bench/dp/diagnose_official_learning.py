@@ -184,6 +184,9 @@ def _crop_audit(policy, observation, seeds, output_dir, *,
     modules=[
         (name,module) for name,module in policy.named_modules()
         if "croprandomizer" in type(module).__name__.lower()]
+    if not modules:
+        raise RuntimeError(
+            "official policy contains no CropRandomizer module to audit")
     rows=[]
     policy_mode=bool(policy.training)
     try:
