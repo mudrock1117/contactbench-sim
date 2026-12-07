@@ -8,8 +8,9 @@ import pytest
 import torch
 
 from force_bench.dp.diagnose_official_learning import (
-    _crop_audit, _dataset_index, _episode_identity, _json_value,
-    _normalizer_difference, _normalizer_report, _policy_prediction)
+    _capture_forward_in, _crop_audit, _dataset_index, _episode_identity,
+    _json_value, _normalizer_difference, _normalizer_report,
+    _policy_prediction, _run_stage)
 from force_bench.dp.official_contract import (
     ABSOLUTE_ACTION_REPRESENTATION,
     ABSOLUTE_OBSERVATION_REPRESENTATION,
@@ -26,7 +27,7 @@ def _identity_actions(batch=1, horizon=16, offset=0.0):
 
 
 class _CropPolicy(torch.nn.Module):
-    def __init__(self, offset=0.0):
+    def __init__(self, offset=0.0, use_standard_forward=False):
         super().__init__()
         from diffusion_policy.model.vision.crop_randomizer import CropRandomizer
         self.crop=CropRandomizer(
@@ -34,10 +35,19 @@ class _CropPolicy(torch.nn.Module):
         self.register_parameter(
             "weight",torch.nn.Parameter(torch.tensor(float(offset))))
         self.normalizer=None
+        self.use_standard_forward=bool(use_standard_forward)
+        self.register_buffer("diagnostic_running",torch.zeros(1))
 
     def predict_action(self, observation):
         image=observation["wrist_rgb"]
-        self.crop(image.flatten(0,1))
+        if self.training:
+            self.diagnostic_running.add_(1)
+        crop_input=image.flatten(0,1)
+        if self.use_standard_forward:
+            self.crop(crop_input)
+        else:
+            # Robomimic ObservationEncoder calls forward_in directly.
+            self.crop.forward_in(crop_input)
         full=_identity_actions(
             batch=image.shape[0],offset=float(self.weight.detach()))
         return {"action_pred":full,"action":full[:,1:9]}
@@ -54,23 +64,59 @@ def test_policy_prediction_validates_full_prediction_and_executable_slice():
     assert result["slice_max_abs"]==0.0
 
 
-def test_crop_audit_uses_upstream_module_and_removes_hook(tmp_path):
-    policy=_CropPolicy().eval()
+@pytest.mark.parametrize("use_standard_forward",(False,True))
+def test_crop_audit_captures_real_path_once_and_restores_state(
+        tmp_path,use_standard_forward):
+    policy=_CropPolicy(use_standard_forward=use_standard_forward).eval()
     observation={
         "wrist_rgb":torch.zeros((1,2,3,240,320)),
         "agent_pos":torch.zeros((1,2,10))}
-    before=dict(policy.crop._forward_hooks)
+    original_bound=policy.crop.forward_in
+    original_running=policy.diagnostic_running.clone()
     rows=_crop_audit(
         policy,observation,[0,1],tmp_path,
         n_obs_steps=2,n_action_steps=8)
     assert len(rows)==1
-    assert rows[0]["crop_shape"]==[76,76]
-    assert rows[0]["eval_output"]["shape"][-2:]==[76,76]
-    assert len(rows[0]["train_samples"])==2
-    assert rows[0]["train_samples"][0]["crop_indices"]
-    assert dict(policy.crop._forward_hooks)==before
+    row=rows[0]
+    assert row["call_method"]=="forward_in"
+    assert row["crop_shape"]==[76,76]
+    assert row["eval"]["output"]["spatial_shape"]==[76,76]
+    assert row["eval"]["call_count"]==1
+    assert len(row["train"])==2
+    assert all(item["call_count"]==1 for item in row["train"])
+    assert all(item["crop_indices"] for item in row["train"])
+    assert "forward_in" not in policy.crop.__dict__
+    assert policy.crop.forward_in.__func__ is original_bound.__func__
     assert policy.training is False
-    assert Path(rows[0]["artifact"]).is_file()
+    torch.testing.assert_close(
+        policy.diagnostic_running,original_running)
+    assert Path(row["artifact"]).is_file()
+
+
+def test_forward_in_capture_restores_after_success_and_exception():
+    policy=_CropPolicy().eval()
+    crop=policy.crop
+    value=torch.arange(
+        2*3*240*320,dtype=torch.float32).reshape(2,3,240,320)
+    expected=crop.forward_in(value)
+    _,call,indices=_capture_forward_in(
+        crop,lambda:crop.forward_in(value))
+    torch.testing.assert_close(call["output"],expected)
+    assert indices==[]
+    assert "forward_in" not in crop.__dict__
+
+    with pytest.raises(RuntimeError,match="intentional"):
+        _capture_forward_in(
+            crop,lambda:(_ for _ in ()).throw(
+                RuntimeError("intentional")))
+    assert "forward_in" not in crop.__dict__
+
+
+def test_forward_in_capture_rejects_unexecuted_crop():
+    crop=_CropPolicy().crop
+    with pytest.raises(RuntimeError,match="executed 0 times"):
+        _capture_forward_in(crop,lambda:None)
+    assert "forward_in" not in crop.__dict__
 
 
 def test_dataset_index_and_episode_identity_are_explicit():
@@ -125,6 +171,21 @@ def test_json_report_rejects_nonfinite_and_serializes_numpy_torch_path(tmp_path)
     with pytest.raises(ValueError,match="non-finite"):
         _json_value({"bad":np.array([np.nan])})
 
+
+
+
+def test_failed_stage_preserves_completed_diagnostic_reports(tmp_path):
+    assert _run_stage(tmp_path,"00_complete",lambda:{"value":1})=={"value":1}
+    with pytest.raises(RuntimeError,match="later failure"):
+        _run_stage(
+            tmp_path,"01_failed",
+            lambda:(_ for _ in ()).throw(RuntimeError("later failure")))
+    complete=json.loads((tmp_path/"00_complete.json").read_text())
+    failed=json.loads((tmp_path/"01_failed.json").read_text())
+    assert complete["status"]=="complete"
+    assert complete["result"]=={"value":1}
+    assert failed["status"]=="failed"
+    assert failed["error_type"]=="RuntimeError"
 
 class _Episode:
     def __init__(self):
@@ -257,6 +318,10 @@ def test_main_real_window_chain_and_report(
     assert report["windows"][0]["dataset_index"]==0
     assert report["windows"][0]["model"]["prediction"]!=(
         report["windows"][0]["ema"]["prediction"])
+    crop_artifact=np.load(report["crop_audit"][0]["artifact"])
+    # main() must audit the actual inference policy (EMA), not workspace.model.
+    np.testing.assert_allclose(
+        crop_artifact["eval_action"][:,0],0.01,atol=1e-7)
     for name in (
             "00_identity.json","01_dataset_and_predictions.json",
             "02_normalizers.json","03_crop_audit.json"):

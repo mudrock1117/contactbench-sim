@@ -171,12 +171,124 @@ def _policy_prediction(policy, observation, seed, *, n_obs_steps,
         "slice_max_abs":delta}
 
 
-def _fork_rng_for(tensor):
-    if tensor.device.type!="cuda":
-        return torch.random.fork_rng()
-    index=tensor.device.index
-    return torch.random.fork_rng(
-        devices=[torch.cuda.current_device() if index is None else index])
+def _snapshot_runtime_state(policy):
+    return {
+        "modes":[(module,bool(module.training))
+                 for module in policy.modules()],
+        "buffers":{
+            name:value.detach().clone()
+            for name,value in policy.named_buffers()}}
+
+
+def _restore_runtime_state(policy, snapshot):
+    current=dict(policy.named_buffers())
+    if set(current)!=set(snapshot["buffers"]):
+        raise RuntimeError("policy buffers changed during crop diagnostics")
+    with torch.no_grad():
+        for name,value in snapshot["buffers"].items():
+            current[name].copy_(value)
+    # Assign flags directly so restoring a parent cannot overwrite a child's
+    # original mixed train/eval state.
+    for module,training in snapshot["modes"]:
+        module.training=training
+
+
+def _capture_forward_in(module, callback, *, capture_random_indices=False):
+    """Capture the actual forward_in invocation used by ObservationEncoder."""
+    if not callable(getattr(module,"forward_in",None)):
+        raise TypeError("crop module has no callable forward_in")
+    original_bound=module.forward_in
+    had_instance_override="forward_in" in module.__dict__
+    original_override=module.__dict__.get("forward_in")
+    calls=[]
+    random_indices=[]
+    upstream=importlib.import_module(type(module).__module__)
+    sampler=getattr(upstream,"sample_random_image_crops",None)
+
+    def wrapped(inputs):
+        output=original_bound(inputs)
+        calls.append({
+            "input":inputs.detach().clone(),
+            "output":output.detach().clone()})
+        return output
+
+    def recording_sampler(*args,**kwargs):
+        crops,indices=sampler(*args,**kwargs)
+        random_indices.append(indices.detach().clone())
+        return crops,indices
+
+    if capture_random_indices and not callable(sampler):
+        raise RuntimeError(
+            f"{type(module).__module__} has no callable "
+            "sample_random_image_crops")
+    module.forward_in=wrapped
+    if capture_random_indices:
+        upstream.sample_random_image_crops=recording_sampler
+    try:
+        result=callback()
+    finally:
+        if capture_random_indices:
+            upstream.sample_random_image_crops=sampler
+        if had_instance_override:
+            module.forward_in=original_override
+        else:
+            del module.forward_in
+    if len(calls)!=1:
+        raise RuntimeError(
+            f"CropRandomizer forward_in executed {len(calls)} times; expected 1")
+    return result,calls[0],random_indices
+
+
+def _capture_crop_prediction(policy, module, observation, seed, *,
+                             training, n_obs_steps, n_action_steps):
+    snapshot=_snapshot_runtime_state(policy)
+    try:
+        policy.train(bool(training))
+        prediction,call,indices=_capture_forward_in(
+            module,
+            lambda:_policy_prediction(
+                policy,observation,seed,
+                n_obs_steps=n_obs_steps,n_action_steps=n_action_steps),
+            capture_random_indices=bool(training))
+    finally:
+        _restore_runtime_state(policy,snapshot)
+    call={
+        name:value.detach().cpu().float()
+        for name,value in call.items()}
+    return prediction,call,[
+        value.detach().cpu().numpy() for value in indices]
+
+
+def _tensor_capture(tensor):
+    array=tensor.detach().cpu().float().numpy()
+    summary=tensor_summary(array)
+    summary.update({
+        "dtype":str(tensor.dtype),
+        "device":str(tensor.device),
+        "spatial_shape":list(tensor.shape[-2:])})
+    return summary
+
+
+def _save_rgb_preview(path, tensor):
+    array=tensor.detach().cpu().float().numpy()
+    while array.ndim>3:
+        array=array[0]
+    if array.ndim!=3 or array.shape[0]!=3:
+        return {"status":"unavailable","reason":
+                f"expected CHW RGB, got {array.shape}"}
+    minimum=float(np.min(array)); maximum=float(np.max(array))
+    if minimum<-1e-6 or maximum>1.0+1e-6:
+        return {
+            "status":"unavailable",
+            "reason":"tensor range is not verified [0,1] RGB",
+            "range":[minimum,maximum]}
+    import imageio.v3 as iio
+    image=np.rint(
+        np.clip(array.transpose(1,2,0),0.0,1.0)*255.0).astype(np.uint8)
+    iio.imwrite(path,image)
+    return {
+        "status":"saved","path":str(path),
+        "shape":list(image.shape),"range":[minimum,maximum]}
 
 
 def _crop_audit(policy, observation, seeds, output_dir, *,
@@ -187,91 +299,105 @@ def _crop_audit(policy, observation, seeds, output_dir, *,
     if not modules:
         raise RuntimeError(
             "official policy contains no CropRandomizer module to audit")
+    policy_modes_before=[
+        (name,bool(module.training))
+        for name,module in policy.named_modules()]
     rows=[]
-    policy_mode=bool(policy.training)
-    try:
-        policy.eval()
-        for module_index,(name,module) in enumerate(modules):
-            captured={}
-            def hook(_module,args,output):
-                if len(args)!=1 or not torch.is_tensor(args[0]):
-                    raise TypeError(
-                        "CropRandomizer hook expected one tensor input")
-                if not torch.is_tensor(output):
-                    raise TypeError(
-                        "CropRandomizer hook expected a tensor output")
-                captured["input_device"]=args[0].detach()
-                captured["input"]=args[0].detach().cpu().float()
-                captured["output"]=output.detach().cpu().float()
-            handle=module.register_forward_hook(hook)
-            try:
-                _policy_prediction(
-                    policy,observation,seeds[0],
-                    n_obs_steps=n_obs_steps,n_action_steps=n_action_steps)
-            finally:
-                handle.remove()
-            if set(captured)!={"input_device","input","output"}:
+    for module_index,(name,module) in enumerate(modules):
+        eval_prediction,eval_call,eval_indices=_capture_crop_prediction(
+            policy,module,observation,seeds[0],training=False,
+            n_obs_steps=n_obs_steps,n_action_steps=n_action_steps)
+        if eval_indices:
+            raise RuntimeError(
+                "eval CropRandomizer unexpectedly sampled random indices")
+        train_rows=[]
+        for seed in seeds[:3]:
+            prediction,call,indices=_capture_crop_prediction(
+                policy,module,observation,seed,training=True,
+                n_obs_steps=n_obs_steps,n_action_steps=n_action_steps)
+            if len(indices)!=1:
                 raise RuntimeError(
-                    f"CropRandomizer {name!r} was not exercised by prediction")
+                    "training forward_in did not expose exactly one actual "
+                    "random-crop index tensor")
+            train_rows.append({
+                "seed":int(seed),"call":call,"indices":indices[0],
+                "prediction":prediction})
 
-            upstream=importlib.import_module(type(module).__module__)
-            sampler=getattr(upstream,"sample_random_image_crops",None)
-            if not callable(sampler):
-                raise RuntimeError(
-                    f"{type(module).__module__} has no callable "
-                    "sample_random_image_crops")
-            original_mode=bool(module.training)
-            train_outputs=[]
-            train_indices=[]
-            def recording_sampler(*args,**kwargs):
-                crops,indices=sampler(*args,**kwargs)
-                train_indices.append(indices.detach().cpu().numpy())
-                return crops,indices
-            upstream.sample_random_image_crops=recording_sampler
-            try:
-                module.train(True)
-                for seed in seeds[:3]:
-                    with _fork_rng_for(captured["input_device"]):
-                        torch.manual_seed(int(seed))
-                        if captured["input_device"].device.type=="cuda":
-                            torch.cuda.manual_seed_all(int(seed))
-                        train_outputs.append(
-                            module(captured["input_device"]).detach()
-                            .cpu().float().numpy())
-            finally:
-                upstream.sample_random_image_crops=sampler
-                module.train(original_mode)
+        prefix=Path(output_dir)/f"crop_{module_index:02d}"
+        np.savez_compressed(
+            prefix.with_suffix(".npz"),
+            input=eval_call["input"].numpy(),
+            eval_output=eval_call["output"].numpy(),
+            eval_action=eval_prediction["action"],
+            **{
+                f"train_output_seed_{row['seed']}":
+                    row["call"]["output"].numpy()
+                for row in train_rows},
+            **{
+                f"train_indices_seed_{row['seed']}":row["indices"]
+                for row in train_rows},
+            **{
+                f"train_action_seed_{row['seed']}":
+                    row["prediction"]["action"]
+                for row in train_rows})
+        input_preview=_save_rgb_preview(
+            prefix.with_name(prefix.name+"_input.png"),
+            eval_call["input"])
+        eval_preview=_save_rgb_preview(
+            prefix.with_name(prefix.name+"_eval.png"),
+            eval_call["output"])
+        train_previews=[
+            _save_rgb_preview(
+                prefix.with_name(
+                    prefix.name+f"_train_seed_{row['seed']}.png"),
+                row["call"]["output"])
+            for row in train_rows]
 
-            prefix=Path(output_dir)/f"crop_{module_index:02d}"
-            np.savez_compressed(
-                prefix.with_suffix(".npz"),
-                input=captured["input"].numpy(),
-                eval_output=captured["output"].numpy(),
-                **{f"train_seed_{seed}":value
-                   for seed,value in zip(seeds,train_outputs)},
-                **{f"train_indices_seed_{seed}":value
-                   for seed,value in zip(seeds,train_indices)})
-            height,width=captured["input"].shape[-2:]
-            crop_height=int(module.crop_height)
-            crop_width=int(module.crop_width)
-            rows.append({
-                "module":name,"class":type(module).__name__,
-                "module_path":type(module).__module__,
-                "input":tensor_summary(captured["input"].numpy()),
-                "eval_output":tensor_summary(captured["output"].numpy()),
-                "crop_shape":[crop_height,crop_width],
-                "eval_mode":"upstream deterministic center_crop",
-                "eval_crop_top_left":[
-                    int(round((height-crop_height)/2.0)),
-                    int(round((width-crop_width)/2.0))],
-                "train_samples":[
-                    {"seed":seed,"output":tensor_summary(value),
-                     "crop_indices":indices.tolist()}
-                    for seed,value,indices in zip(
-                        seeds,train_outputs,train_indices)],
-                "artifact":str(prefix.with_suffix(".npz"))})
-    finally:
-        policy.train(policy_mode)
+        input_height,input_width=eval_call["input"].shape[-2:]
+        output_height,output_width=eval_call["output"].shape[-2:]
+        rows.append({
+            "module":name,"class":type(module).__name__,
+            "module_path":type(module).__module__,
+            "call_method":"forward_in",
+            "eval":{
+                "seed":int(seeds[0]),"training":False,
+                "call_count":1,
+                "input":_tensor_capture(eval_call["input"]),
+                "output":_tensor_capture(eval_call["output"]),
+                "preview_input":input_preview,
+                "preview_output":eval_preview},
+            "train":[{
+                "seed":row["seed"],"training":True,
+                "call_count":1,
+                "input":_tensor_capture(row["call"]["input"]),
+                "output":_tensor_capture(row["call"]["output"]),
+                "crop_indices":row["indices"].tolist(),
+                "preview_output":preview}
+                for row,preview in zip(train_rows,train_previews)],
+            "input_shape":list(module.input_shape),
+            "crop_shape":[int(module.crop_height),int(module.crop_width)],
+            "num_crops":int(module.num_crops),
+            "pos_enc":bool(module.pos_enc),
+            "original_image_spatial_shape":[
+                int(input_height),int(input_width)],
+            "crop_output_spatial_shape":[
+                int(output_height),int(output_width)],
+            "spatial_size_changed":bool(
+                (input_height,input_width)!=
+                (output_height,output_width)),
+            "area_coverage":float(
+                output_height*output_width/(input_height*input_width)),
+            "random_crop_coordinates_available":True,
+            "artifact":str(prefix.with_suffix(".npz")),
+            "method_restored":
+                "forward_in" not in module.__dict__,
+            "model_state_restored":True})
+    policy_modes_after=[
+        (name,bool(module.training))
+        for name,module in policy.named_modules()]
+    if policy_modes_after!=policy_modes_before:
+        raise RuntimeError(
+            "policy train/eval modes were not restored after crop audit")
     return rows
 
 
