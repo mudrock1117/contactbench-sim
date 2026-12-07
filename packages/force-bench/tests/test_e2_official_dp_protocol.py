@@ -520,3 +520,152 @@ def test_b7_wide_crop_preset_isolated_from_b6_protocol():
     b7_contract,_=_checkpoint_contract(b7)
     assert b6_contract!=b7_contract
     assert b7_contract["visual_crop_shape"]==[216,288]
+
+
+def test_multi_episode_wide_crop_config_only_changes_scope_and_budget():
+    from copy import deepcopy
+    from pathlib import Path
+
+    from omegaconf import OmegaConf
+    from force_bench.dp.official import _checkpoint_contract
+
+    config_dir=Path(__file__).parents[1]/"config"/"dp"
+    single=OmegaConf.load(
+        config_dir/"official_allen_key_single_episode_wide_crop_v2.yaml")
+    multi=OmegaConf.load(
+        config_dir/"official_allen_key_multi_episode_wide_crop_v2.yaml")
+    one=OmegaConf.to_container(single,resolve=False)
+    many=OmegaConf.to_container(multi,resolve=False)
+
+    assert one["task"]["dataset"]["episode_id"]=="${oc.env:TB_DP_EPISODE_ID}"
+    assert many["task"]["dataset"]["episode_id"] is None
+    assert one["training"]["num_epochs"]==1
+    assert many["training"]["num_epochs"]==24
+    assert many["training"]["resume"] is False
+    assert one["policy"]==many["policy"]
+    assert one["shape_meta"]==many["shape_meta"]
+    assert one["dataloader"]==many["dataloader"]
+    assert one["optimizer"]==many["optimizer"]
+    assert one["ema"]==many["ema"]
+    assert many["policy"]["crop_shape"]==[216,288]
+    assert many["dataloader"]["batch_size"]==4
+    assert many["optimizer"]["lr"]==pytest.approx(1e-4)
+    assert many["task"]["dataset"]["sampling_protocol"]==CAUSAL_PROTOCOL
+    assert many["contactbench_contract"]["training_scope"]==(
+        "manifest_train_split_all_episodes")
+    assert many["contactbench_contract"]["expected_train_episode_count"]==8
+    assert many["contactbench_contract"]["expected_validation_episode_count"]==1
+
+    normalized=deepcopy(many)
+    normalized["name"]=one["name"]
+    normalized["exp_name"]=one["exp_name"]
+    normalized["logging"]=deepcopy(one["logging"])
+    normalized["multi_run"]=deepcopy(one["multi_run"])
+    normalized["training"]["num_epochs"]=one["training"]["num_epochs"]
+    normalized["task"]["dataset"]["episode_id"]=(
+        one["task"]["dataset"]["episode_id"])
+    normalized["contactbench_contract"]["train_episode_id"]=(
+        one["contactbench_contract"]["train_episode_id"])
+    for key in (
+            "training_scope","expected_train_episode_count",
+            "expected_validation_episode_count"):
+        normalized["contactbench_contract"].pop(key)
+    normalized["contactbench_contract"]["evaluation_semantics"]=(
+        one["contactbench_contract"]["evaluation_semantics"])
+    assert normalized==one
+
+    single_contract,_=_checkpoint_contract(single)
+    multi_contract,_=_checkpoint_contract(multi)
+    assert single_contract!=multi_contract
+    assert multi_contract["training_scope"]==(
+        "manifest_train_split_all_episodes")
+
+
+def test_multi_episode_preset_uses_manifest_train_split_despite_stale_filter(
+        tmp_path,monkeypatch):
+    hydra=pytest.importorskip("hydra")
+    from omegaconf import OmegaConf
+    from force_bench.dp.audit_official_dataset import (
+        _summary,_training_budget)
+
+    train=[
+        _official_episode(tmp_path,f"seed{seed}",seed)
+        for seed in range(26,34)]
+    validation=_official_episode(tmp_path,"seed34",34)
+    test_episode=_official_episode(tmp_path,"seed35",35)
+
+    def entry(path):
+        metadata=json.loads((path/"metadata.json").read_text())
+        return {
+            "path":path.name,
+            "episode_id":metadata["episode_id"],
+            "seed":metadata["seed"]}
+    manifest=tmp_path/"multi_split.json"
+    manifest.write_text(json.dumps({
+        "version":1,
+        "task":"tighten_screw_with_allen_key_from_table",
+        "splits":{
+            "train":[entry(path) for path in train],
+            "validation":[entry(validation)],
+            "test":[entry(test_episode)]}}))
+    monkeypatch.setenv("TB_DP_DATA",str(tmp_path))
+    monkeypatch.setenv("TB_DP_SPLIT_MANIFEST",str(manifest))
+    monkeypatch.setenv("TB_DP_EPISODE_ID","stale_single_episode_filter")
+
+    config_dir=__import__("pathlib").Path(__file__).parents[1]/"config"/"dp"
+    cfg=OmegaConf.load(
+        config_dir/"official_allen_key_multi_episode_wide_crop_v2.yaml")
+    OmegaConf.resolve(cfg)
+    train_dataset=hydra.utils.instantiate(cfg.task.dataset,split="train")
+    validation_dataset=hydra.utils.instantiate(
+        cfg.task.dataset,split="validation")
+    test_dataset=hydra.utils.instantiate(cfg.task.dataset,split="test")
+
+    assert train_dataset.episode_id_filter is None
+    assert train_dataset.split=="train"
+    assert validation_dataset.split=="validation"
+    assert test_dataset.split=="test"
+    assert [path.name for path in train_dataset.episode_paths]==[
+        f"seed{seed}" for seed in range(26,34)]
+    assert [path.name for path in validation_dataset.episode_paths]==["seed34"]
+    assert [path.name for path in test_dataset.episode_paths]==["seed35"]
+    assert len({
+        *train_dataset.episode_paths,
+        *validation_dataset.episode_paths,
+        *test_dataset.episode_paths})==10
+
+    summary=_summary(train_dataset)
+    test_summary=_summary(test_dataset,include_numeric=False)
+    assert test_summary["numeric_labels_inspected"] is False
+    assert "action_min" not in test_summary
+    assert summary["episode_count"]==8
+    assert len(summary["windows_per_episode"])==8
+    assert sum(
+        row["window_count"]
+        for row in summary["windows_per_episode"])==len(train_dataset)
+    assert all(
+        0<=episode_index<len(train_dataset.base.episodes)
+        for episode_index,_anchor in train_dataset.base.samples)
+    assert all(
+        anchor+train_dataset.horizon<=len(
+            train_dataset.base.episodes[episode_index]["policy_ticks"])
+        for episode_index,anchor in train_dataset.base.samples)
+
+    normalizer=train_dataset.get_normalizer()
+    assert set(normalizer.params_dict)=={
+        "action","agent_pos","wrist_rgb"}
+    with pytest.raises(ValueError,match="train split"):
+        validation_dataset.get_normalizer()
+    with pytest.raises(ValueError,match="train split"):
+        test_dataset.get_normalizer()
+
+    budget=_training_budget(cfg,train_dataset)
+    expected_batches=(
+        len(train_dataset)+int(cfg.dataloader.batch_size)-1
+    )//int(cfg.dataloader.batch_size)
+    assert budget["dataloader_batches_per_epoch"]==expected_batches
+    assert budget["optimizer_updates_per_complete_epoch"]==expected_batches
+    assert budget["configured_complete_epochs"]==24
+    assert budget["configured_target_global_step"]==expected_batches*24
+    assert budget["target_global_step_24_complete_epochs"]==(
+        expected_batches*24)
