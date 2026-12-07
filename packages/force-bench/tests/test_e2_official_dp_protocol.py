@@ -460,3 +460,63 @@ def test_b6_absolute_state_config_changes_only_observation_protocol():
     normalized_new["contactbench_contract"]["observation_representation"]=(
         old_dict["contactbench_contract"]["observation_representation"])
     assert normalized_new==old_dict
+
+
+def test_b7_wide_crop_preset_isolated_from_b6_protocol():
+    from copy import deepcopy
+    from pathlib import Path
+
+    from omegaconf import OmegaConf
+    from force_bench.dp.official import _checkpoint_contract
+
+    config_dir=Path(__file__).parents[1]/"config"/"dp"
+    b6=OmegaConf.load(
+        config_dir/"official_allen_key_single_episode_absolute_state_v2.yaml")
+    b7=OmegaConf.load(
+        config_dir/"official_allen_key_single_episode_wide_crop_v2.yaml")
+    b6_dict=OmegaConf.to_container(b6,resolve=False)
+    b7_dict=OmegaConf.to_container(b7,resolve=False)
+
+    assert b6_dict["policy"]["crop_shape"]==[76,76]
+    assert b7_dict["policy"]["crop_shape"]==[216,288]
+    assert b6_dict["shape_meta"]==b7_dict["shape_meta"]
+    assert b7_dict["shape_meta"]["obs"]["wrist_rgb"]["shape"]==[3,240,320]
+    assert b7_dict["shape_meta"]["obs"]["agent_pos"]["shape"]==[10]
+    assert b7_dict["shape_meta"]["action"]["shape"]==[10]
+    assert b7_dict["horizon"]==16
+    assert b7_dict["n_obs_steps"]==2
+    assert b7_dict["n_action_steps"]==8
+    assert b7_dict["dataloader"]["batch_size"]==4
+    assert b7_dict["optimizer"]["lr"]==pytest.approx(1e-4)
+    assert b7_dict["policy"]["noise_scheduler"]["num_train_timesteps"]==100
+    assert b7_dict["policy"]["num_inference_steps"]==100
+    assert b7_dict["policy"]["eval_fixed_crop"] is True
+    assert b7_dict["policy"]["obs_encoder_group_norm"] is True
+    assert b6_dict["ema"]==b7_dict["ema"]
+    assert b6_dict["optimizer"]==b7_dict["optimizer"]
+    assert b6_dict["training"]==b7_dict["training"]
+    assert b6_dict["task"]==b7_dict["task"]
+    assert b6_dict["contactbench_contract"]["action_representation"]==(
+        b7_dict["contactbench_contract"]["action_representation"])
+    assert b6_dict["contactbench_contract"]["observation_representation"]==(
+        b7_dict["contactbench_contract"]["observation_representation"])
+    assert b6_dict["contactbench_contract"]["sampling_protocol"]==(
+        b7_dict["contactbench_contract"]["sampling_protocol"])
+    assert b7_dict["contactbench_contract"]["visual_crop_shape"]==[216,288]
+    assert b6_dict["multi_run"]["run_dir"]!=b7_dict["multi_run"]["run_dir"]
+
+    # Normalize only the explicitly permitted experiment identity, crop and
+    # checkpoint-contract discriminator differences.
+    normalized=deepcopy(b7_dict)
+    normalized["name"]=b6_dict["name"]
+    normalized["exp_name"]=b6_dict["exp_name"]
+    normalized["logging"]=deepcopy(b6_dict["logging"])
+    normalized["multi_run"]=deepcopy(b6_dict["multi_run"])
+    normalized["policy"]["crop_shape"]=b6_dict["policy"]["crop_shape"]
+    normalized["contactbench_contract"].pop("visual_crop_shape")
+    assert normalized==b6_dict
+
+    b6_contract,_=_checkpoint_contract(b6)
+    b7_contract,_=_checkpoint_contract(b7)
+    assert b6_contract!=b7_contract
+    assert b7_contract["visual_crop_shape"]==[216,288]
