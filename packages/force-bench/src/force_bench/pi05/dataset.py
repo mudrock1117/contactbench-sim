@@ -11,6 +11,7 @@ from force_bench.dp.official_contract import validate_eef_episode_arrays
 from force_bench.dp.official_dataset import _pose_matrix, resolve_episode_splits
 from force_bench.robot.eef_action import encode_relative_eef, relative_eef_history
 from .official import activate_openpi
+from .action_protocol import sample_action_window
 
 CARD_PROMPT = "pick up the thin object on the table"
 ALLEN_KEY_PROMPT = "tighten the screw with the Allen key."
@@ -49,6 +50,7 @@ class ContactBenchPi05Dataset:
                 policy_time_config=timing))
         if not len(self.base):
             raise ValueError(f"no pi0.5 windows under {data_path}")
+        self.timing = timing
         self.prompt = str(spec["prompt"] if prompt is None else prompt)
         self.task = task
         self.policy_hz = policy_hz
@@ -62,16 +64,22 @@ class ContactBenchPi05Dataset:
     def __len__(self):
         return len(self.base)
 
-    def __getitem__(self, index):
+    def action_window_metadata(self, index):
+        """Sampling metadata for diagnostics; never enters model observations."""
         sample = self.base[index]
         ep = self.episodes[str(sample["episode_id"])]
         anchor_s = float(np.asarray(sample["timestamp"])[-1])
-        query = anchor_s + np.arange(ACTION_HORIZON, dtype=np.float64) / self.policy_hz
-        action_times = np.asarray(ep["timestamps"][:-1], dtype=np.float64)
-        indices = causal_indices(action_times, query)
-        if np.any(indices < 0) or np.any(indices >= len(ep["actions"])):
-            raise IndexError("pi0.5 action chunk crosses episode boundary")
-        anchor_index = int(indices[0])
+        window = sample_action_window(
+            np.asarray(ep["timestamps"][:-1], dtype=np.float64), anchor_s,
+            policy_hz=self.policy_hz, horizon=ACTION_HORIZON,
+            protocol=self.timing.sampling_protocol)
+        return sample, ep, window
+
+    def __getitem__(self, index):
+        sample, ep, window = self.action_window_metadata(index)
+        anchor_s = window.anchor_timestamp
+        indices = window.source_indices
+        anchor_index = window.anchor_index
         anchor = _pose_matrix(
             ep["action_anchor_tcp_pose_world_xyzw"][anchor_index])
         actions = np.stack([
