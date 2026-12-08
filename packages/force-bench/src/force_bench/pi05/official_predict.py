@@ -27,8 +27,8 @@ def main(argv=None):
         data_path=a.data, model_root=a.model_root,
         task=a.task, split_manifest=a.split_manifest, policy_hz=a.policy_hz)
     item = ContactBenchPi05Dataset(
-        a.data, task=a.task, split_manifest=a.split_manifest,
-        split=a.split)[0]
+        a.data, task=a.task, policy_hz=a.policy_hz,
+        split_manifest=a.split_manifest, split=a.split)[0]
     result = policy.infer({
         "wrist_rgb": item["wrist_rgb"],
         "state": item["state"],
