@@ -24,14 +24,14 @@ def main(argv=None):
     p.add_argument("--task", choices=tuple(TASK_SPECS), default="retrieve_card_from_deck")
     p.add_argument("--split-manifest")\n    p.add_argument("--policy-hz", type=int, choices=(12,24))
     a = p.parse_args(argv)
-    _, policy = load_policy(
+    configured_hz = int(TASK_SPECS[a.task]["policy_hz"] if a.policy_hz is None else a.policy_hz)\n    _, policy = load_policy(
         a.profile, a.checkpoint, device=a.device,
         data_path=a.data, model_root=a.model_root,
         task=a.task, split_manifest=a.split_manifest, policy_hz=a.policy_hz)
     print(json.dumps({
         "event": "ready", "port": a.port,
         "implementation": "Physical-Intelligence/openpi@15a9616",
-        "action_shape": [32, 10], "policy_hz": int(\n            TASK_SPECS[a.task]["policy_hz"] if a.policy_hz is None else a.policy_hz),
+        "action_shape": [32, 10], "policy_hz": configured_hz,
         "task": a.task, "prompt": TASK_SPECS[a.task]["prompt"],
     }), flush=True)
     with socket.socket() as listener:
@@ -48,7 +48,7 @@ def main(argv=None):
                         break
                     try:
                         wrist = np.asarray(request["rgb_wrist"], np.uint8)
-                        state = np.asarray(request["state"], np.float32)
+                        state = np.asarray(request["state"], np.float32)\n                        request_hz = int(np.asarray(request["policy_hz"]).item())\n                        if request_hz != configured_hz:\n                            raise ValueError(\n                                f"policy_hz mismatch: server={configured_hz}, client={request_hz}")
                         if wrist.shape != (3, 240, 320):
                             raise ValueError(f"rgb_wrist has shape {wrist.shape}")
                         if state.shape != (10,):
