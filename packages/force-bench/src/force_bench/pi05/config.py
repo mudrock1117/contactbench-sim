@@ -13,7 +13,7 @@ DEFAULT_MODEL_ROOT = Path("/home/zdh/contactbench_models/pi05")
 DEFAULT_DATA = Path("outputs/datasets/card_multimodal_a4")
 ASSET_ID = "contactbench_card"
 ALLEN_KEY_ASSET_ID = "contactbench_allen_key_24hz"
-ALLEN_KEY_ASSET_ID_12HZ = "contactbench_allen_key_12hz"
+ALLEN_KEY_ASSET_ID_12HZ = "contactbench_allen_key"
 
 
 activate_openpi()
