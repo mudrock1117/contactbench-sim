@@ -39,6 +39,25 @@ def main(argv=None):
                 if a.task.startswith("tighten_screw") else ASSET_ID)
     output = Path(a.output) / asset_id
     normalize.save(output, result)
+    protocol = {
+        "task": a.task,
+        "asset_id": asset_id,
+        "policy_hz": int(dataset.policy_hz),
+        "physics_hz": 60,
+        "prediction_horizon": 32,
+        "observation_horizon": 1,
+        "action_representation":
+            "fixed_chunk_anchor_relative_eef_xyz_rot6d_absolute_gripper_width_m",
+        "sampling_protocol": dataset.timing.sampling_protocol,
+        "dataset_identity": str(Path(a.data).resolve()),
+        "split_manifest_identity": (
+            None if a.split_manifest is None
+            else str(Path(a.split_manifest).resolve())),
+        "fit_split": "train",
+        "seed35_read": False,
+    }
+    (output / "contactbench_protocol.json").write_text(
+        json.dumps(protocol, indent=2, allow_nan=False) + "\n")
     print({
         "output": str(output / "norm_stats.json"),
         "windows": len(dataset), "state_dim": 10,
