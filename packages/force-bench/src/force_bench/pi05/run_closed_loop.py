@@ -1,4 +1,4 @@
-"""24 Hz ContactBench closed loop for the official pi0.5 socket policy."""
+"""Task-scoped ContactBench closed loop for the official pi0.5 socket policy."""
 from __future__ import annotations
 
 import argparse
@@ -9,7 +9,7 @@ import numpy as np
 from force_bench.data.timebase import PolicyTimeConfig
 from force_bench.dp.transport import receive_arrays, send_arrays
 from force_bench.policy.env import ClosedLoopPolicyEnv, PolicyEnvConfig
-from force_bench.policy.evaluation import CardRetrievalPolicyEvaluator
+from force_bench.policy.evaluation import CardRetrievalPolicyEvaluator, AllenKeyPolicyEvaluator
 from force_bench.robot.eef_action import pose_xyzw_to_matrix, relative_eef_history
 
 
@@ -35,33 +35,41 @@ def _request(conn, observation):
 
 def main(argv=None):
     p = argparse.ArgumentParser()
-    p.add_argument("--scene", default="retrieve_card_from_deck")
+    p.add_argument("--scene", choices=("retrieve_card_from_deck", "tighten_screw_with_allen_key_from_table"), default="retrieve_card_from_deck")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8767)
     p.add_argument("--execution-horizon", type=int, default=8)
-    p.add_argument("--max-fast-steps", type=int, default=24)
+    p.add_argument("--max-fast-steps", type=int)
+    p.add_argument("--time-limit-s", type=float, choices=(60.0, 80.0), default=60.0)
+    p.add_argument("--strict-qa", action="store_true")
     a = p.parse_args(argv)
     if not 1 <= a.execution_horizon <= 32:
         raise ValueError("execution_horizon must be in [1,32]")
+    policy_hz = 12 if a.scene == "tighten_screw_with_allen_key_from_table" else 24
+    max_steps = a.max_fast_steps if a.max_fast_steps is not None else int(round(a.time_limit_s * policy_hz))
     timing = PolicyTimeConfig(
-        physics_hz=60, policy_hz=24,
+        physics_hz=60, policy_hz=policy_hz,
         observation_horizon=1, action_horizon=32)
+    evaluator = (AllenKeyPolicyEvaluator() if a.scene.startswith("tighten_screw")
+                 else CardRetrievalPolicyEvaluator())
     env = ClosedLoopPolicyEnv(
-        a.scene, evaluator=CardRetrievalPolicyEvaluator(),
+        a.scene, evaluator=evaluator,
         config=PolicyEnvConfig(
-            control_hz=24, visual_mode="wrist", rgb_fps=12,
+            control_hz=policy_hz, visual_mode="wrist", rgb_fps=12,
             rgb_width=320, rgb_height=240, observation_horizon=1,
             action_type="eef_relative_10d", include_tactile=False,
-            time_config=timing, max_steps=a.max_fast_steps))
+            time_config=timing, max_steps=max_steps,
+            enable_task_physics=a.scene.startswith("tighten_screw"),
+            enable_strict_qa=(a.strict_qa and a.scene.startswith("tighten_screw"))))
     executed = replans = 0
     conn = socket.create_connection((a.host, a.port))
     try:
         observation = env.reset()
-        while not env.done and executed < a.max_fast_steps:
+        while not env.done and executed < max_steps:
             actions = _request(conn, observation)
             env.replan(actions)
             replans += 1
-            for _ in range(min(a.execution_horizon, a.max_fast_steps - executed)):
+            for _ in range(min(a.execution_horizon, max_steps - executed)):
                 observation, _, terminated, truncated, info = env.step_next()
                 executed += 1
                 print(json.dumps({
@@ -78,7 +86,10 @@ def main(argv=None):
                     break
         print(json.dumps({
             "event": "finished", "fast_steps": executed,
-            "replans": replans, "evaluation": env.evaluate(),
+            "replans": replans, "policy_hz": policy_hz,
+            "physics_hz": 60, "time_limit_s": a.time_limit_s,
+            "task": a.scene, "strict_qa_requested": bool(a.strict_qa),
+            "evaluation": env.evaluate(),
         }), flush=True)
     finally:
         conn.close()
