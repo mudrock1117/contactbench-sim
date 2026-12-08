@@ -9,6 +9,11 @@ from force_bench.robot.eef_action import pose_xyzw_to_matrix
 
 def _json(path, value):
     path.write_text(json.dumps(value, indent=2, allow_nan=False), encoding="utf-8")
+def _csv(path, rows):
+    rows=list(rows)
+    fields=sorted({key for row in rows for key in row}) or ["status"]
+    with path.open("w",newline="",encoding="utf-8") as stream:
+        writer=csv.DictWriter(stream,fieldnames=fields); writer.writeheader(); writer.writerows(rows)
 def _finite(value):
     a=np.asarray(value); return bool(np.isfinite(a).all())
 def _rot_angle(a,b):
@@ -150,8 +155,8 @@ def main(argv=None):
     _sheet(episodes,"fixed",out/"fixed_contact_sheet.png",missing)
     shift,contact,gripper=_closed_loop(a.closed_loop)
     _json(out/"expert_vs_closed_loop.json",shift)
-    _json(out/"contact_loss_events.csv",contact)
-    _json(out/"gripper_open_events.csv",gripper)
+    _csv(out/"contact_loss_events.csv",contact)
+    _csv(out/"gripper_open_events.csv",gripper)
     _json(out/"missing_fields.json",missing)
     _json(out/"summary.json",{"train_count":len(splits["train"]),
         "validation_count":len(splits["validation"]),"test_read":False,
