@@ -1,6 +1,6 @@
 """Serial, process-isolated multi-episode Allen Key expert replay."""
 from __future__ import annotations
-import argparse,csv,json,os,subprocess,sys,time
+import argparse,json,subprocess,sys,time
 from pathlib import Path
 
 MODES=("expert_world_target_12hz","pi05_expert_relative_12hz",
@@ -118,6 +118,10 @@ def main(argv=None):
             continue
         if a.resume and output.exists() and status=="incompatible_config":
             raise RuntimeError(f"{output}: incompatible existing run; refusing reuse")
+        if output.exists() and not valid:
+            archived=output.with_name(
+                output.name+f".incomplete-{int(time.time())}")
+            output.rename(archived)
         output.mkdir(parents=True,exist_ok=True)
         (output/"batch_run_config.json").write_text(
             json.dumps(contract,indent=2,allow_nan=False)+"\n")
