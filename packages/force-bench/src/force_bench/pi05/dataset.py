@@ -18,7 +18,7 @@ ALLEN_KEY_PROMPT = "tighten the screw with the Allen key."
 PROMPT = CARD_PROMPT
 TASK_SPECS = {
     "retrieve_card_from_deck": dict(prompt=CARD_PROMPT, policy_hz=24),
-    "tighten_screw_with_allen_key_from_table": dict(prompt=ALLEN_KEY_PROMPT, policy_hz=12),
+    "tighten_screw_with_allen_key_from_table": dict(prompt=ALLEN_KEY_PROMPT, policy_hz=24),
 }
 ACTION_REPRESENTATION = "fixed_chunk_anchor_relative_eef_xyz_rot6d_absolute_gripper_width_m"
 ACTION_DIM = 10
@@ -36,8 +36,8 @@ class ContactBenchPi05Dataset:
             raise ValueError(f"unsupported pi0.5 task {task!r}")
         spec = TASK_SPECS[task]
         policy_hz = int(spec["policy_hz"] if policy_hz is None else policy_hz)
-        if task == "tighten_screw_with_allen_key_from_table" and policy_hz != 12:
-            raise ValueError("Allen Key pi0.5 contract requires 12 Hz")
+        if task == "tighten_screw_with_allen_key_from_table" and policy_hz not in (12,24):
+            raise ValueError("Allen Key pi0.5 policy_hz must be 24 (official) or 12 (legacy)")
         timing = PolicyTimeConfig(
             physics_hz=PHYSICS_HZ, policy_hz=policy_hz,
             observation_horizon=1, action_horizon=ACTION_HORIZON)
@@ -109,7 +109,7 @@ class ContactBenchPi05Dataset:
             "policy_hz": np.float32(self.policy_hz),
             "task": self.task,
             "action_representation": ACTION_REPRESENTATION,
-            "rgb_hz": np.float32(12.0),
+            "rgb_hz": np.float32(24.0),
         }
 
 
