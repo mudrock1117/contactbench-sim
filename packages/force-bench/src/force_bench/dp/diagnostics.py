@@ -141,18 +141,32 @@ class ClosedLoopDiagnosticWriter:
         self.actions = self.root / "actions.jsonl"
 
     def replan(self, index, *, timestamp, rgb, agent_pos, anchor,
-               gripper_width, actions, request_elapsed_s):
+               gripper_width, actions, request_elapsed_s, tactile=None,
+               tactile_valid=None, tactile_timestamp=None,
+               tactile_age_s=None):
         rgb = require_finite("rgb", rgb)
         agent_pos = require_finite("agent_pos", agent_pos)
         actions = require_finite("actions", actions)
-        np.savez_compressed(
-            self.root / f"replan_{index:04d}.npz",
+        arrays = dict(
             timestamp=np.float64(timestamp), rgb=np.asarray(rgb, np.uint8),
             agent_pos=np.asarray(agent_pos, np.float32),
             anchor=np.asarray(anchor, np.float64),
             gripper_width=np.float64(gripper_width),
             actions=np.asarray(actions, np.float32),
             request_elapsed_s=np.float64(request_elapsed_s))
+        tactile_fields=(tactile,tactile_valid,tactile_timestamp,tactile_age_s)
+        if any(value is not None for value in tactile_fields):
+            if not all(value is not None for value in tactile_fields):
+                raise ValueError("diagnostic tactile fields must be complete")
+            arrays.update(
+                tactile=require_finite("tactile",tactile).astype(np.float32),
+                tactile_valid=require_finite(
+                    "tactile_valid",tactile_valid).astype(np.float32),
+                tactile_timestamp=require_finite(
+                    "tactile_timestamp",tactile_timestamp).astype(np.float64),
+                tactile_age_s=require_finite(
+                    "tactile_age_s",tactile_age_s).astype(np.float64))
+        np.savez_compressed(self.root / f"replan_{index:04d}.npz", **arrays)
 
     def action(self, payload):
         with self.actions.open("a", encoding="utf-8") as stream:

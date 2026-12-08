@@ -47,8 +47,8 @@ def main(argv=None):
     image_uint8=np.rint(image_float.numpy()*255.0).clip(0,255).astype(np.uint8)
     agent_np=agent.numpy().astype(np.float32)
     observation={
-        "wrist_rgb":image_float.unsqueeze(0).to(args.device),
-        "agent_pos":agent.unsqueeze(0).to(args.device)}
+        key:value.unsqueeze(0).to(args.device)
+        for key,value in item["obs"].items()}
     client=InferenceClient(args.host,args.port)
     comparisons=[]
     try:
@@ -78,7 +78,12 @@ def main(argv=None):
         "split":args.split,"index":args.index,
         "inputs":{"wrist_rgb_uint8":tensor_summary(image_uint8),
                   "wrist_rgb_model_float":tensor_summary(image_float.numpy()),
-                  "agent_pos":tensor_summary(agent_np)},
+                  "agent_pos":tensor_summary(agent_np),
+                  **({"tactile":tensor_summary(
+                          item["obs"]["tactile"].numpy()),
+                      "tactile_valid":tensor_summary(
+                          item["obs"]["tactile_valid"].numpy())}
+                     if "tactile" in item["obs"] else {})},
         "local_model":model_state_fingerprint(policy),
         "checkpoint_state":checkpoint_state,
         "action_representation":action_representation,

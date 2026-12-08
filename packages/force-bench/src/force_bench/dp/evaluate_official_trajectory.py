@@ -64,10 +64,24 @@ def _window(dataset,item,anchor_index,n_action_steps=8):
     if not aligned["valid"].all():
         raise ValueError("diagnostic window has no causal wrist RGB history")
     rgb=np.asarray(aligned["frames"],np.uint8)
-    return {"rgb":rgb,"agent":agent,"expert":expert,"query":query,
+    result={"rgb":rgb,"agent":agent,"expert":expert,"query":query,
             "state_times":state_t,
             "source_indices":aidx,"source_times":source_t[aidx],
             "rgb_times":aligned["timestamps"],"anchor":anchor}
+    if getattr(dataset,"include_tactile",False):
+        pressure=np.asarray(episode["tactile"][hidx],dtype=np.float32)
+        valid=np.asarray(episode["tactile_valid"][hidx],dtype=np.float32)
+        if pressure.shape!=(history_steps,2,16,16):
+            raise ValueError(f"diagnostic tactile shape {pressure.shape} is invalid")
+        if (not np.isfinite(pressure).all() or np.any(pressure<0)
+                or not np.all((valid==0)|(valid==1))):
+            raise ValueError("diagnostic tactile pressure or validity is invalid")
+        pressure=pressure.copy()
+        pressure[valid==0]=0
+        result.update(tactile=pressure,tactile_valid=valid,
+                      tactile_timestamp=episode["timestamps"][hidx].copy(),
+                      tactile_source_indices=hidx.copy())
+    return result
 
 
 def main(argv=None):
@@ -128,6 +142,11 @@ def main(argv=None):
         observation={
             "wrist_rgb":torch.from_numpy(sample["rgb"]).float().unsqueeze(0).to(args.device)/255.0,
             "agent_pos":torch.from_numpy(sample["agent"]).unsqueeze(0).to(args.device)}
+        if getattr(dataset,"include_tactile",False):
+            observation["tactile"]=torch.from_numpy(
+                sample["tactile"]).unsqueeze(0).to(args.device)
+            observation["tactile_valid"]=torch.from_numpy(
+                sample["tactile_valid"]).unsqueeze(0).to(args.device)
         prediction_result=predict_with_seed(
             policy,observation,args.seed+window_number)
         raw_prediction=official_prediction_sequence(prediction_result)

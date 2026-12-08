@@ -90,6 +90,8 @@ def main(argv=None):
                    help="optional read-only evidence output; disabled by default")
     p.add_argument("--inference-seed",type=int,
                    help="optional per-replan deterministic diagnostic seed")
+    p.add_argument("--include-tactile",action="store_true",
+                   help="require causal dual-pad 16x16 pressure observations")
     a=p.parse_args(argv)
     try:
         a.execution_horizon=validate_execution_horizon(a.execution_horizon)
@@ -103,7 +105,9 @@ def main(argv=None):
                  else "eef_relative_10d")
     env=ClosedLoopPolicyEnv(a.scene,evaluator=evaluator,
         config=PolicyEnvConfig(control_hz=a.policy_hz,visual_mode="wrist",rgb_fps=a.policy_hz,
-        rgb_width=320,rgb_height=240,observation_horizon=a.observation_horizon,action_type=action_type,
+        rgb_width=320,rgb_height=240,observation_horizon=a.observation_horizon,
+        include_tactile=a.include_tactile,tactile_hz=a.policy_hz,tactile_size=16,
+        action_type=action_type,
         time_config=timing,max_steps=a.max_steps,
         enable_task_physics=(a.enable_task_physics or a.strict_qa),
         enable_strict_qa=a.strict_qa))
@@ -111,6 +115,10 @@ def main(argv=None):
     client=None; steps=replans=0
     try:
         obs=env.reset()
+        if a.include_tactile and not getattr(env.rig,"gel_sensors",None):
+            raise RuntimeError(
+                "C3-A checkpoint requires real GelSight sensors; "
+                "set TB_GELSIGHT=1 and use a GelSight-capable scene")
         client=InferenceClient(a.host,a.port)
         while not env.done:
             history=_validated_history(
@@ -132,18 +140,37 @@ def main(argv=None):
             width_before=float(obs["robot_joint_position"][7:9].sum())
             seed=(None if a.inference_seed is None
                   else a.inference_seed+replans)
+            tactile = valid = tactile_timestamp = tactile_age_s = None
+            if a.include_tactile:
+                tactile=np.stack([x["tactile"] for x in history]).astype(np.float32)
+                valid=np.stack([x["tactile_valid"] for x in history]).astype(np.float32)
+                tactile_timestamp=np.asarray(
+                    [x["tactile_timestamp"] for x in history],dtype=np.float64)
+                tactile_age_s=np.asarray(
+                    [x["tactile_age_s"] for x in history],dtype=np.float64)
+                if tactile.shape!=(a.observation_horizon,2,16,16):
+                    raise ValueError(f"invalid online tactile {tactile.shape}")
+                if np.any(tactile_timestamp >
+                          np.asarray([x["timestamp"] for x in history])+1e-12):
+                    raise ValueError("online tactile observation is from the future")
             chunk,request_elapsed=timed_prediction(
                 client,agent,{"wrist":images},seed=seed,task_name=a.scene,
                 action_representation=a.action_representation,
                 observation_representation=a.observation_representation,
-                expected_observation_horizon=a.observation_horizon)
+                expected_observation_horizon=a.observation_horizon,
+                tactile=tactile,tactile_valid=valid,
+                tactile_timestamp=tactile_timestamp,tactile_age_s=tactile_age_s,
+                expected_tactile_enabled=a.include_tactile)
             if chunk.shape!=(8,10) or not np.isfinite(chunk).all():
                 raise ValueError(f"official predict_action must return [8,10], got {chunk.shape}")
             if writer is not None:
                 writer.replan(
                     replans,timestamp=env.t,rgb=images,agent_pos=agent,
                     anchor=anchor_before_request,gripper_width=width_before,
-                    actions=chunk,request_elapsed_s=request_elapsed)
+                    actions=chunk,request_elapsed_s=request_elapsed,
+                    tactile=tactile,tactile_valid=valid,
+                    tactile_timestamp=tactile_timestamp,
+                    tactile_age_s=tactile_age_s)
             env.replan(chunk); replans+=1
             for chunk_index in range(a.execution_horizon):
                 action=np.asarray(chunk[chunk_index],float)
@@ -194,6 +221,7 @@ def main(argv=None):
                           "execution_horizon":a.execution_horizon,
                           "observation_horizon":a.observation_horizon,
                           "action_representation":a.action_representation,
+                          "tactile_enabled":a.include_tactile,
                           "evaluation":evaluation}),flush=True)
     finally:
         _close_resources(client,env)

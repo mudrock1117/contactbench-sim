@@ -175,7 +175,8 @@ class ContactBenchOfficialDPDataset(BaseImageDataset):
                  episode_id=None,
                  sampling_protocol=CAUSAL_PROTOCOL_LEGACY,
                  action_representation=RELATIVE_ACTION_REPRESENTATION,
-                 observation_representation=RELATIVE_OBSERVATION_REPRESENTATION):
+                 observation_representation=RELATIVE_OBSERVATION_REPRESENTATION,
+                 include_tactile=False, tactile_size=16):
         super().__init__()
         split = "validation" if split == "val" else str(split)
         if split not in _SPLITS:
@@ -186,6 +187,10 @@ class ContactBenchOfficialDPDataset(BaseImageDataset):
         self.camera = str(camera)
         self.action_representation = str(action_representation)
         self.observation_representation = str(observation_representation)
+        self.include_tactile = bool(include_tactile)
+        self.tactile_size = int(tactile_size)
+        if self.include_tactile and self.tactile_size != 16:
+            raise ValueError("official tactile pressure requires a 16x16 grid")
         # Validate before reading episodes; protocol selection is never inferred
         # from action value ranges.
         encode_eef_action(
@@ -206,7 +211,8 @@ class ContactBenchOfficialDPDataset(BaseImageDataset):
             val_ratio=val_ratio, split_manifest=split_manifest,
             episode_id=episode_id, sampling_protocol=sampling_protocol,
             action_representation=action_representation,
-            observation_representation=observation_representation)
+            observation_representation=observation_representation,
+            include_tactile=include_tactile, tactile_size=tactile_size)
         splits = resolve_episode_splits(
             data_path, split_manifest, val_ratio=val_ratio, seed=seed,
             success_only=success_only)
@@ -234,7 +240,8 @@ class ContactBenchOfficialDPDataset(BaseImageDataset):
         spec = WindowSpec(
             observation_horizon=int(observation_horizon),
             action_horizon=int(horizon), camera_name=self.camera,
-            include_privileged=False, policy_time_config=self.timing)
+            include_privileged=False, include_tactile=self.include_tactile,
+            policy_time_config=self.timing)
         self.base = EpisodeWindowDataset(self.episode_paths, spec)
         self.episodes = {}
         for item in self.base.episodes:
@@ -318,13 +325,41 @@ class ContactBenchOfficialDPDataset(BaseImageDataset):
         if not np.allclose(sample["timestamp"], numeric["timestamp"]):
             raise RuntimeError("numeric and RGB observation timestamps diverged")
         image = np.asarray(sample["rgb"], dtype=np.float32) / 255.0
-        return {
-            "obs": {
-                "wrist_rgb": torch.from_numpy(image),
-                "agent_pos": torch.from_numpy(numeric["agent_pos"]),
-            },
-            "action": torch.from_numpy(numeric["action"]),
+        obs = {
+            "wrist_rgb": torch.from_numpy(image),
+            "agent_pos": torch.from_numpy(numeric["agent_pos"]),
         }
+        if self.include_tactile:
+            if "tactile" not in sample or "tactile_valid" not in sample:
+                raise ValueError(
+                    f"{numeric['episode_path']}: tactile pressure was requested "
+                    "but the episode has no aligned tactile arrays")
+            pressure = np.asarray(sample["tactile"], dtype=np.float32)
+            valid_raw = np.asarray(sample["tactile_valid"])
+            expected_pressure = (
+                self.timing.observation_horizon, 2,
+                self.tactile_size, self.tactile_size)
+            expected_valid = (self.timing.observation_horizon, 2)
+            if pressure.shape != expected_pressure:
+                raise ValueError(
+                    f"tactile pressure {pressure.shape} != {expected_pressure}")
+            if valid_raw.shape != expected_valid:
+                raise ValueError(
+                    f"tactile_valid {valid_raw.shape} != {expected_valid}")
+            if not np.isfinite(pressure).all() or np.any(pressure < 0):
+                raise ValueError("tactile pressure must be finite and nonnegative")
+            if valid_raw.dtype == np.bool_:
+                valid = valid_raw.astype(np.float32)
+            else:
+                valid = np.asarray(valid_raw, dtype=np.float32)
+                if (not np.isfinite(valid).all()
+                        or not np.all((valid == 0.0) | (valid == 1.0))):
+                    raise ValueError("tactile_valid must contain only 0 or 1")
+            pressure = pressure.copy()
+            pressure[valid == 0.0] = 0.0
+            obs["tactile"] = torch.from_numpy(pressure)
+            obs["tactile_valid"] = torch.from_numpy(valid)
+        return {"obs": obs, "action": torch.from_numpy(numeric["action"])}
 
     def get_validation_dataset(self):
         kwargs = dict(self._init_kwargs)
@@ -343,6 +378,11 @@ class ContactBenchOfficialDPDataset(BaseImageDataset):
             "agent_pos": np.concatenate([row["agent_pos"] for row in numeric]),
         }, last_n_dims=1, mode=mode, **kwargs)
         normalizer["wrist_rgb"] = SingleFieldLinearNormalizer.create_identity()
+        if self.include_tactile:
+            # Raw pressure remains Pa. log1p(P/scale) is applied exactly once
+            # inside the tactile encoder, shared by training and inference.
+            normalizer["tactile"] = SingleFieldLinearNormalizer.create_identity()
+            normalizer["tactile_valid"] = SingleFieldLinearNormalizer.create_identity()
         return normalizer
 
     def get_all_actions(self):

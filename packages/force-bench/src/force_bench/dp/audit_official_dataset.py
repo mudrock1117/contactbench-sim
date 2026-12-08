@@ -56,6 +56,27 @@ def _summary(dataset, *, include_numeric=True):
         rows=[dataset._numeric_sample(i) for i in range(len(dataset))]
         actions=np.concatenate([row["action"] for row in rows])
         states=np.concatenate([row["agent_pos"] for row in rows])
+        tactile_stats=None
+        if getattr(dataset,"include_tactile",False):
+            pressure_rows=[]; invalid_indices=[]
+            for sample_index in range(len(dataset)):
+                obs=dataset[sample_index]["obs"]
+                pressure=obs["tactile"].numpy()
+                valid=obs["tactile_valid"].numpy().astype(bool)
+                if np.any(valid):
+                    pressure_rows.append(pressure[valid].reshape(-1))
+                if np.any(~valid):
+                    invalid_indices.append(sample_index)
+            valid_pressure=(np.concatenate(pressure_rows)
+                            if pressure_rows else np.empty(0,dtype=np.float32))
+            tactile_stats=dict(
+                shape=[2,16,16],dtype="float32",units="Pa",
+                invalid_window_count=len(invalid_indices),
+                invalid_window_indices=invalid_indices,
+                valid_value_count=int(valid_pressure.size),
+                minimum=(None if not valid_pressure.size else float(valid_pressure.min())),
+                maximum=(None if not valid_pressure.size else float(valid_pressure.max())),
+                mean=(None if not valid_pressure.size else float(valid_pressure.mean())))
         first=rows[0]
         last=rows[-1]
         offset=int(dataset.timing.observation_horizon)-1
@@ -71,6 +92,7 @@ def _summary(dataset, *, include_numeric=True):
             action_max=actions.max(axis=0).tolist(),
             agent_pos_min=states.min(axis=0).tolist(),
             agent_pos_max=states.max(axis=0).tolist(),
+            tactile=tactile_stats,
             first_history_timestamps=first["timestamp"].tolist(),
             first_history_source_indices=(
                 first["state_source_indices"].tolist()),

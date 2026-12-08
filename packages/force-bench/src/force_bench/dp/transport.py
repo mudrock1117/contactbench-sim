@@ -40,10 +40,23 @@ class InferenceClient:
     def predict(self, proprio, images, *, seed=None, return_details=False,
                 task_name=None, action_representation=None,
                 observation_representation=None,
-                expected_observation_horizon=None):
+                expected_observation_horizon=None, tactile=None,
+                tactile_valid=None, tactile_timestamp=None,
+                tactile_age_s=None, expected_tactile_enabled=False):
         payload = {"proprio": np.asarray(proprio, dtype=np.float32)}
         payload.update({f"rgb_{name}": np.asarray(value, dtype=np.uint8)
                         for name, value in images.items()})
+        payload["expected_tactile_enabled"] = np.asarray(
+            bool(expected_tactile_enabled))
+        tactile_fields = (tactile, tactile_valid, tactile_timestamp, tactile_age_s)
+        if any(value is not None for value in tactile_fields):
+            if not all(value is not None for value in tactile_fields):
+                raise ValueError("all tactile transport fields must be supplied together")
+            payload["tactile"] = np.asarray(tactile, dtype=np.float32)
+            payload["tactile_valid"] = np.asarray(tactile_valid, dtype=np.float32)
+            payload["tactile_timestamp"] = np.asarray(
+                tactile_timestamp, dtype=np.float64)
+            payload["tactile_age_s"] = np.asarray(tactile_age_s, dtype=np.float64)
         if task_name is not None:
             payload["expected_task"] = np.frombuffer(
                 str(task_name).encode(), dtype=np.uint8)
@@ -91,6 +104,12 @@ class InferenceClient:
                 raise RuntimeError(
                     f"inference response observation horizon {actual_horizon!r} "
                     f"!= expected {int(expected_observation_horizon)}")
+        actual_tactile = bool(
+            response.get("tactile_enabled", np.asarray(False)).item())
+        if actual_tactile != bool(expected_tactile_enabled):
+            raise RuntimeError(
+                f"inference response tactile_enabled={actual_tactile} "
+                f"!= expected {bool(expected_tactile_enabled)}")
         if not return_details:
             return actions
         result = dict(response)
