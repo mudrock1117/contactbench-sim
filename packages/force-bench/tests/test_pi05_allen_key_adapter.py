@@ -21,7 +21,8 @@ def test_anchor_local_relative_action_roundtrip():
     assert not np.allclose(action[:3],target[:3,3]-anchor[:3,3])
 
 def test_allen_key_task_contract_is_12hz_and_official_lora(tmp_path):
-    pytest.importorskip("openpi")
+    from force_bench.pi05.official import activate_openpi
+    activate_openpi()
     from force_bench.pi05.config import make_config,ALLEN_KEY_ASSET_ID
     cfg=make_config("smoke_lora",exp_name="ak",data_path="d",
         model_root=tmp_path,task="tighten_screw_with_allen_key_from_table",
@@ -37,7 +38,8 @@ def test_allen_key_task_contract_is_12hz_and_official_lora(tmp_path):
     assert cfg.policy_metadata["action_representation"].startswith("fixed_chunk_anchor")
 
 def test_missing_camera_masks_do_not_claim_valid_images():
-    pytest.importorskip("openpi")
+    from force_bench.pi05.official import activate_openpi
+    activate_openpi()
     from force_bench.pi05.dataset import ContactBenchInputs,ALLEN_KEY_PROMPT
     from openpi.models import model
     x=ContactBenchInputs(model.ModelType.PI05)({
@@ -49,7 +51,8 @@ def test_missing_camera_masks_do_not_claim_valid_images():
     assert not x["image_mask"]["right_wrist_0_rgb"]
 
 def test_no_openpi_delta_actions_in_contactbench_factory(tmp_path):
-    pytest.importorskip("openpi")
+    from force_bench.pi05.official import activate_openpi
+    activate_openpi()
     from force_bench.pi05.config import make_config
     cfg=make_config("smoke_lora",exp_name="ak",model_root=tmp_path,
        task="tighten_screw_with_allen_key_from_table")
