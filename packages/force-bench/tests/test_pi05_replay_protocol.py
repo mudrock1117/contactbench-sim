@@ -1,7 +1,7 @@
 """CPU contracts for tolerant pi0.5 sampling and 32x8 expert replay."""
 import numpy as np
 import pytest
-from force_bench.data.timebase import CAUSAL_PROTOCOL
+from force_bench.data.timebase import CAUSAL_PROTOCOL, causal_tolerance
 from force_bench.pi05.action_protocol import sample_action_window
 from force_bench.policy.replay_protocol import (
     EXPERT_RELATIVE_12HZ, PI05_EXPERT_RELATIVE_12HZ,
@@ -55,6 +55,38 @@ def test_legacy_relative_mode_keeps_same_local_encoding():
         PI05_EXPERT_RELATIVE_12HZ,actual_anchor=anchor,
         expert_anchor=anchor,expert_target=target,gripper_width_m=.02)
     np.testing.assert_array_equal(legacy,pi05)
+
+def test_exact_and_tolerant_final_action_boundaries():
+    source=np.arange(200,dtype=np.float64)/60.0
+    exact=sample_action_window(source,source[-1],policy_hz=12,horizon=1)
+    assert exact.source_indices.tolist()==[len(source)-1]
+    tolerance=causal_tolerance(source,np.asarray([source[-1]]),protocol=CAUSAL_PROTOCOL)
+    rounded=sample_action_window(
+        source,source[-1]+tolerance/2,policy_hz=12,horizon=1)
+    assert rounded.source_indices.tolist()==[len(source)-1]
+    with pytest.raises(IndexError,match="boundary"):
+        sample_action_window(
+            source,source[-1]+2*tolerance,policy_hz=12,horizon=1)
+
+
+def test_complete_32_step_window_keeps_last_action_once():
+    source=np.arange(200,dtype=np.float64)/60.0
+    anchor=source[-1]-31/12
+    window=sample_action_window(source,anchor,policy_hz=12,horizon=32)
+    assert window.source_indices[-1]==len(source)-1
+    assert len(np.unique(window.source_indices))==32
+    assert window.repeated_source_count==0
+    tolerance=causal_tolerance(source,window.query_timestamps)
+    with pytest.raises(IndexError,match="boundary"):
+        sample_action_window(
+            source,anchor+2*tolerance,policy_hz=12,horizon=32)
+
+
+def test_card_24hz_boundary_sampling_remains_supported():
+    source=np.arange(80,dtype=np.float64)/60.0
+    window=sample_action_window(source,0.0,policy_hz=24,horizon=4)
+    assert window.source_indices.tolist()==[0,2,5,7]
+
 
 def test_window_rejects_negative_and_episode_overflow():
     source=np.arange(20,dtype=np.float64)/60.0
