@@ -38,6 +38,8 @@ class ContactBenchPi05Dataset:
         policy_hz = int(spec["policy_hz"] if policy_hz is None else policy_hz)
         if task == "tighten_screw_with_allen_key_from_table" and policy_hz not in (12,24):
             raise ValueError("Allen Key pi0.5 policy_hz must be 24 (official) or 12 (legacy)")
+        if task == "retrieve_card_from_deck" and policy_hz != 24:
+            raise ValueError("Card pi0.5 remains fixed at 24 Hz")
         timing = PolicyTimeConfig(
             physics_hz=PHYSICS_HZ, policy_hz=policy_hz,
             observation_horizon=1, action_horizon=ACTION_HORIZON)
