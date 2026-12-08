@@ -90,11 +90,26 @@ def _sheet(episodes,camera,out,missing):
         root=Path(path)/"rgb"/camera
         files=sorted(root.glob("*.png"))
         if not files: continue
-        # Without a recorded phase timestamp these are explicitly uniform time samples.
-        for i in np.linspace(0,len(files)-1,min(4,len(files))).round().astype(int):
+        selections=[]; log=Path(path)/"expert_log.npz"; ts_file=root/"timestamps.npy"
+        if log.exists() and ts_file.exists():
+            with np.load(log,allow_pickle=False) as z:
+                phase_key=next((k for k in ("phase","ph","expert_phase") if k in z),None)
+                time_key=next((k for k in ("t","timestamp","timestamps") if k in z),None)
+                if phase_key and time_key:
+                    phases=np.asarray(z[phase_key]).astype(str)
+                    event_t=np.asarray(z[time_key],float)
+                    rgb_t=np.asarray(np.load(ts_file,allow_pickle=False),float)
+                    for label in dict.fromkeys(phases.tolist()):
+                        event=float(event_t[np.flatnonzero(phases==label)[0]])
+                        index=int(np.searchsorted(rgb_t,event,side="right")-1)
+                        if 0<=index<len(files): selections.append((index,f"recorded_phase={label}"))
+        if not selections:
+            selections=[(int(i),"time_sample") for i in
+                        np.linspace(0,len(files)-1,min(4,len(files))).round()]
+        for i,label in selections[:8]:
             im=Image.open(files[i]).convert("RGB").resize((320,240))
             ImageDraw.Draw(im).rectangle((0,0,320,18),fill="black")
-            ImageDraw.Draw(im).text((4,3),f"seed={ep.metadata.get('seed')} time_sample {i}",fill="white")
+            ImageDraw.Draw(im).text((4,3),f"seed={ep.metadata.get('seed')} {label} {i}",fill="white")
             tiles.append(im)
     if not tiles:
         missing.append({"field":f"{camera} contact sheet","reason":"no PNG attachments"}); return
