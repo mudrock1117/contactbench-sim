@@ -1,5 +1,7 @@
 """Static/CPU contracts for D3 audit and Allen Key official pi0.5 adapter."""
 from pathlib import Path
+from types import SimpleNamespace
+import re
 import numpy as np
 import pytest
 from force_bench.robot.eef_action import encode_relative_eef,decode_relative_eef
@@ -28,7 +30,7 @@ def test_allen_key_task_contract_is_12hz_and_official_lora(tmp_path):
     assert cfg.model.action_horizon==32
     assert cfg.model.paligemma_variant=="gemma_2b_lora"
     assert cfg.model.action_expert_variant=="gemma_300m_lora"
-    assert cfg.freeze_filter==cfg.model.get_freeze_filter()
+    assert repr(cfg.freeze_filter)==repr(cfg.model.get_freeze_filter())
     assert cfg.data.asset_id==ALLEN_KEY_ASSET_ID
     assert cfg.policy_metadata["policy_hz"]==12
     assert cfg.policy_metadata["prompt"]=="tighten the screw with the Allen key."
@@ -59,7 +61,13 @@ def test_d3_audit_source_seals_seed35_and_never_guesses_39d_offsets():
     assert "26 <= int(seed) <= 34" in source
     assert "seed35_read" in source
     assert "observation field mapping" in source
-    assert "observations"][18" not in source
+    assert 'observations"][18' not in source
+    assert not re.search(r"""observations[\'\"]?\s*\[\s*(?:[:,]\s*)?(?:18|19|20)\b""", source)
+    from force_bench.data.audit_d3_dataset import _named_initial
+    missing=[]
+    result=_named_initial(SimpleNamespace(metadata={"episode_id":"example"}),missing)
+    assert result=={}
+    assert missing and missing[0]["field"]=="tool/screw initial pose"
 
 def test_card_defaults_remain_24hz():
     from force_bench.pi05.dataset import TASK_SPECS
