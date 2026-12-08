@@ -4,7 +4,8 @@ from __future__ import annotations
 from pathlib import Path
 import numpy as np
 
-from .config import (ASSET_ID, ALLEN_KEY_ASSET_ID, ALLEN_KEY_ASSET_ID_12HZ,\n                     DEFAULT_DATA, DEFAULT_MODEL_ROOT, make_config)
+from .config import (ASSET_ID, ALLEN_KEY_ASSET_ID, ALLEN_KEY_ASSET_ID_12HZ,
+                     DEFAULT_DATA, DEFAULT_MODEL_ROOT, make_config)
 from .official import activate_openpi
 
 
@@ -33,7 +34,8 @@ def load_policy(config_profile, checkpoint, *, device=None,
     profile = str(config_profile)
     config = make_config(
         profile, exp_name="inference", data_path=data_path,
-        model_root=model_root, task=task, split_manifest=split_manifest,\n        policy_hz=policy_hz)
+        model_root=model_root, task=task, split_manifest=split_manifest,
+        policy_hz=policy_hz)
     resolved_hz = int(config.policy_metadata["policy_hz"])
     asset_id = ((ALLEN_KEY_ASSET_ID if resolved_hz == 24 else ALLEN_KEY_ASSET_ID_12HZ)
                 if task.startswith("tighten_screw") else ASSET_ID)
