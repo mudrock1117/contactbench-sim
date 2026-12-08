@@ -23,7 +23,8 @@ def _request(conn, observation, policy_hz):
     width = float(observation["robot_joint_position"][7:9].sum())
     state = relative_eef_history(
         pose[None], np.asarray([width]), pose)[0].astype(np.float32)
-    send_arrays(conn, {"rgb_wrist": rgb, "state": state,\n                       "policy_hz": np.asarray(policy_hz, np.int32)})
+    send_arrays(conn, {"rgb_wrist": rgb, "state": state,
+                       "policy_hz": np.asarray(policy_hz, np.int32)})
     response = receive_arrays(conn)
     if "error" in response:
         raise RuntimeError(bytes(np.asarray(response["error"], np.uint8)).decode())
@@ -38,7 +39,8 @@ def main(argv=None):
     p.add_argument("--scene", choices=("retrieve_card_from_deck", "tighten_screw_with_allen_key_from_table"), default="retrieve_card_from_deck")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8767)
-    p.add_argument("--execution-horizon", type=int, default=8)\n    p.add_argument("--policy-hz", type=int, choices=(12,24))
+    p.add_argument("--execution-horizon", type=int, default=8)
+    p.add_argument("--policy-hz", type=int, choices=(12,24))
     p.add_argument("--max-fast-steps", type=int)
     p.add_argument("--time-limit-s", type=float, choices=(60.0, 80.0), default=60.0)
     p.add_argument("--strict-qa", action="store_true")
