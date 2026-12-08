@@ -40,7 +40,7 @@ def _effective(mode,args):
 def _contract(seed,split,episode,episode_id,mode,args):
     return dict(version=VERSION,seed=seed,split=split,
       episode_path=str(episode),episode_id=episode_id,mode=mode,
-      policy_hz=12,physics_hz=60,sampling_protocol=args.sampling_protocol,
+      policy_hz=_mode_hz(mode),physics_hz=60,sampling_protocol=args.sampling_protocol,
       strict_qa=bool(args.strict_qa),
       post_policy_probe=bool(args.post_policy_probe),
       geometry_qa=bool(args.geometry_qa),**_effective(mode,args))
@@ -63,6 +63,16 @@ def _parse_import(value):
     seed,mode,path=value.split(":",2)
     if mode not in MODES: raise ValueError(f"unsupported imported mode {mode}")
     return int(seed),mode,Path(path).resolve()
+
+def _identity(entry):
+    return tuple(entry.get(key) for key in (
+        "seed","mode","policy_hz","prediction_horizon","execution_horizon",
+        "observation_horizon","sampling_protocol","episode_id"))
+
+def _upsert(entries,entry):
+    identity=_identity(entry)
+    entries[:]=[old for old in entries if _identity(old)!=identity]
+    entries.append(entry)
 
 def _write_manifest(root,entries):
     (root/"batch_manifest.json").write_text(
@@ -150,7 +160,9 @@ def main(argv=None):
             result=subprocess.run(command,stdout=log,stderr=subprocess.STDOUT,
                                   check=False)
         valid,status=_complete(output,contract)
-        run_status=status if valid else f"failed_exit_{result.returncode}_{status}"
+        run_status=(status if valid and result.returncode==0
+                    else "runtime_error" if result.returncode!=0
+                    else "incomplete_output")
         entry={**contract,"result_path":str(output),
                "result_source":"executed","run_status":run_status,
                "returncode":result.returncode}
