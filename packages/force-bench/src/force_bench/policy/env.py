@@ -408,8 +408,8 @@ class ClosedLoopPolicyEnv:
                 "truncated": False, "termination_reason": "simulation_exception",
                 "expert_replay_supported": False}
 
-    def replan(self, actions):
-        """Replace an action chunk without changing its declared semantics."""
+    def replan(self, actions, *, diagnostic_anchor_world=None):
+        """Replace a chunk; optional anchor override is diagnostic-only."""
         actions=np.asarray(actions)
         if (self.config.time_config is not None
                 and len(actions)>self.config.time_config.action_horizon):
@@ -418,7 +418,8 @@ class ClosedLoopPolicyEnv:
         self._absolute_chunk=None
         self._absolute_next=0
         if self.config.action_type=="eef_absolute_10d":
-            anchor=self.action_adapter.set_chunk_anchor(self.t)
+            anchor=self.action_adapter.set_chunk_anchor(
+                self.t, world_from_tcp=diagnostic_anchor_world)
             raw=actions.copy()
             relative=[]
             targets=[]
@@ -434,7 +435,8 @@ class ClosedLoopPolicyEnv:
         else:
             self.chunk_executor.replan(actions)
             if self.config.action_type=="eef_relative_10d":
-                self.action_adapter.set_chunk_anchor(self.t)
+                self.action_adapter.set_chunk_anchor(
+                    self.t, world_from_tcp=diagnostic_anchor_world)
 
     def step_next(self):
         """Execute exactly the next action from the current prediction chunk."""
