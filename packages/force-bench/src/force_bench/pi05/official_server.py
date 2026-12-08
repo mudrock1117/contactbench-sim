@@ -8,7 +8,7 @@ import numpy as np
 
 from force_bench.dp.transport import receive_arrays, send_arrays
 from .config import DEFAULT_DATA, DEFAULT_MODEL_ROOT
-from .dataset import PROMPT
+from .dataset import TASK_SPECS
 from .inference import load_policy
 
 
@@ -21,14 +21,18 @@ def main(argv=None):
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8767)
     p.add_argument("--device", default=None)
+    p.add_argument("--task", choices=tuple(TASK_SPECS), default="retrieve_card_from_deck")
+    p.add_argument("--split-manifest")
     a = p.parse_args(argv)
     _, policy = load_policy(
         a.profile, a.checkpoint, device=a.device,
-        data_path=a.data, model_root=a.model_root)
+        data_path=a.data, model_root=a.model_root,
+        task=a.task, split_manifest=a.split_manifest)
     print(json.dumps({
         "event": "ready", "port": a.port,
         "implementation": "Physical-Intelligence/openpi@15a9616",
-        "action_shape": [32, 10], "policy_hz": 24,
+        "action_shape": [32, 10], "policy_hz": int(TASK_SPECS[a.task]["policy_hz"]),
+        "task": a.task, "prompt": TASK_SPECS[a.task]["prompt"],
     }), flush=True)
     with socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -52,7 +56,7 @@ def main(argv=None):
                         result = policy.infer({
                             "wrist_rgb": wrist.transpose(1, 2, 0),
                             "state": state,
-                            "prompt": PROMPT,
+                            "prompt": TASK_SPECS[a.task]["prompt"],
                         })
                         actions = np.asarray(result["actions"], np.float32)
                         if actions.shape != (32, 10) or not np.isfinite(actions).all():
