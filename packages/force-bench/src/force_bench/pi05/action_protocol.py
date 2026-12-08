@@ -2,7 +2,8 @@
 from __future__ import annotations
 from dataclasses import dataclass
 import numpy as np
-from force_bench.data.timebase import CAUSAL_PROTOCOL, causal_indices
+from force_bench.data.timebase import (
+    CAUSAL_PROTOCOL, causal_indices, causal_tolerance)
 
 @dataclass(frozen=True)
 class ActionWindow:
@@ -25,6 +26,11 @@ def sample_action_window(action_timestamps, anchor_timestamp, *,
     if not np.isfinite(anchor) or policy_hz<=0 or int(horizon)<1:
         raise ValueError("anchor, policy_hz and horizon must be valid")
     query=anchor+np.arange(int(horizon),dtype=np.float64)/float(policy_hz)
+    tolerance=causal_tolerance(source,query,protocol=protocol)
+    if query[0] < source[0]-tolerance:
+        raise IndexError("action window starts before the episode")
+    if query[-1] > source[-1]+tolerance:
+        raise IndexError("action window crosses the episode boundary")
     indices=causal_indices(source,query,protocol=protocol).astype(np.int64)
     legacy=(np.searchsorted(source,query,side="right")-1).astype(np.int64)
     if np.any(indices<0):
@@ -32,9 +38,8 @@ def sample_action_window(action_timestamps, anchor_timestamp, *,
     if np.any(indices>=len(source)):
         raise IndexError("action window crosses the episode boundary")
     selected=source[indices]
-    # causal_indices already checks tolerance; this rejects gross future leakage.
-    frame=np.diff(source).min() if len(source)>1 else 0.0
-    if np.any(selected>query+max(frame*1e-6,32*np.finfo(float).eps)):
+    # causal_indices already checks this; keep an explicit window invariant.
+    if np.any(selected>query+tolerance):
         raise RuntimeError("action window selected a true future command")
     return ActionWindow(
         anchor_timestamp=anchor,query_timestamps=query,
