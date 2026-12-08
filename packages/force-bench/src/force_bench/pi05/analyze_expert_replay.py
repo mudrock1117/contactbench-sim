@@ -113,6 +113,10 @@ def analyze_run(entry):
                       is not None else "unavailable"),
       "failed_checks":evaluation.get("failed_checks"),
       "unsupported_checks":evaluation.get("unsupported_checks"),
+      "penetration_pass":_nested(checks,"no_mesh_penetration","pass"),
+      "penetration_max_mm":_nested(checks,"no_mesh_penetration","max_penetration_mm"),
+      "penetration_time_s":_nested(checks,"no_mesh_penetration","time_s"),
+      "penetration_physics_step":_nested(checks,"no_mesh_penetration","physics_step"),
       "segment_statistics":segments,"chunk_boundaries":boundaries,
       "missing_fields":[name for name,value in (
         ("screw_angle_rad",angle),("drive_torque_Nm",torque),
