@@ -312,6 +312,10 @@ def main(argv=None):
                             "mode":args.mode,
                             "command_timestamp":info.get("command_timestamp"),
                             "effective_until":info.get("effective_until"),
+                            "action_physics_steps":int(round(
+                                (float(info.get("effective_until",env.t))
+                                 -float(info.get("command_timestamp",env.t)))
+                                *float(env.rig.fps))),
                             "expert_source_index":source_index,
                             "expert_source_timestamp":float(
                                 transition_times[source_index]),
