@@ -10,10 +10,12 @@ import numpy as np
 
 from force_bench.appendix_tasks.registry import BY_NAME
 from force_bench.data.episode import load_episode
-from force_bench.data.timebase import CAUSAL_PROTOCOL, PolicyTimeConfig
+from force_bench.data.timebase import (
+    CAUSAL_PROTOCOL, CAUSAL_PROTOCOLS, PolicyTimeConfig)
 from force_bench.policy.env import ClosedLoopPolicyEnv, PolicyEnvConfig
 from force_bench.policy.replay_protocol import (
     EXPERT_12HZ_MODES, EXPERT_RELATIVE_12HZ, EXPERT_WORLD_TARGET_12HZ,
+    PI05_EXPERT_RELATIVE_12HZ,
     ReplayCounters, chunk_plan, expert_action_10d, expert_policy_samples,
     replay_scene_plan)
 from force_bench.robot.eef_action import (
@@ -156,8 +158,12 @@ def main(argv=None):
     parser.add_argument("--max-actions", type=int)
     parser.add_argument("--observation-horizon", type=int, default=1)
     parser.add_argument(
-        "--execution-horizon", type=int, default=16,
-        help="12 Hz actions executed before replanning; use 8 for Official DP")
+        "--execution-horizon", type=int,
+        help="actions executed per fixed-anchor chunk; defaults to 8 for pi0.5 and 16 otherwise")
+    parser.add_argument("--prediction-horizon", type=int,
+                        help="predicted chunk length; defaults to 32 for pi0.5 and 16 otherwise")
+    parser.add_argument("--sampling-protocol", choices=CAUSAL_PROTOCOLS,
+                        default=CAUSAL_PROTOCOL)
     parser.add_argument("--strict-qa", action="store_true")
     parser.add_argument("--post-policy-probe", action="store_true")
     parser.add_argument("--geometry-qa", action="store_true")
@@ -169,10 +175,15 @@ def main(argv=None):
         parser.error("--max-actions must be positive")
     if args.observation_horizon < 1:
         parser.error("--observation-horizon must be positive")
-    if not 1 <= args.execution_horizon <= 16:
-        parser.error("--execution-horizon must be in [1, 16]")
-    if args.mode in EXPERT_12HZ_MODES and args.execution_horizon != 1:
-        parser.error("expert diagnostic modes require --execution-horizon 1")
+    pi05_mode = args.mode == PI05_EXPERT_RELATIVE_12HZ
+    prediction_horizon = (32 if pi05_mode else 16) if args.prediction_horizon is None else args.prediction_horizon
+    execution_horizon = (8 if pi05_mode else 16) if args.execution_horizon is None else args.execution_horizon
+    if prediction_horizon < 1 or not 1 <= execution_horizon <= prediction_horizon:
+        parser.error("horizons require 1 <= execution <= prediction")
+    if args.mode in (EXPERT_RELATIVE_12HZ, EXPERT_WORLD_TARGET_12HZ) and execution_horizon != 1:
+        parser.error("legacy expert diagnostic modes require --execution-horizon 1")
+    if pi05_mode and (prediction_horizon != 32 or args.observation_horizon != 1):
+        parser.error("pi0.5 replay requires prediction horizon 32 and observation horizon 1")
 
     ep = load_episode(args.episode)
     if ep.metadata.get("task") != TASK:
@@ -188,8 +199,9 @@ def main(argv=None):
         else "eef_delta")
     time_config = PolicyTimeConfig(
         physics_hz=60.0, policy_hz=hz,
-        observation_horizon=args.observation_horizon, action_horizon=16,
-        sampling_protocol=CAUSAL_PROTOCOL)
+        observation_horizon=args.observation_horizon,
+        action_horizon=prediction_horizon,
+        sampling_protocol=args.sampling_protocol)
     env = ClosedLoopPolicyEnv(
         TASK,
         config=PolicyEnvConfig(
@@ -255,7 +267,7 @@ def main(argv=None):
             total = len(ticks)
             for index, predicted, execute in chunk_plan(
                     total, time_config.action_horizon,
-                    args.execution_horizon):
+                    execution_horizon):
                 source = source_grid[index:index + predicted]
                 anchor_source = int(source[0])
                 expert_anchor = pose_xyzw_to_matrix(
@@ -294,7 +306,10 @@ def main(argv=None):
                             "timestamp_lag_s":float(
                                 ticks[action_index]
                                 -transition_times[source_index]),
+                            "chunk_start_index":index,
+                            "chunk_offset":offset,
                             "expert_anchor_tcp_world":expert_anchor,
+                            "actual_chunk_anchor_tcp_world":actual_anchor,
                             "expert_target_tcp_world":pose_xyzw_to_matrix(
                                 targets[source_index]),
                             "raw_action_10d":chunk[offset],
@@ -355,9 +370,10 @@ def main(argv=None):
         summary = {
             "mode": args.mode,
             **counters.as_dict(),
-            "prediction_horizon": 16,
+            "prediction_horizon": prediction_horizon,
             "execution_horizon": (
-                args.execution_horizon if relative_mode else 1),
+                execution_horizon if relative_mode else 1),
+            "sampling_protocol": args.sampling_protocol,
             "physics_steps": physics_steps,
             "simulated_duration_s": policy_duration,
             "terminated": bool(terminated),
