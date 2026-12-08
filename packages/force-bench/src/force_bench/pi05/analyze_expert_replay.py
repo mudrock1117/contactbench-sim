@@ -91,8 +91,15 @@ def analyze_run(entry):
         short_tail=len(rows)-starts[-1]
     return {**{k:entry.get(k) for k in ("seed","split","mode","prediction_horizon",
       "execution_horizon","result_source","run_status")},
-      "executed_actions":summary.get("attempted_actions"),
+      "attempted_actions":summary.get("attempted_actions"),
+      "successful_actions":summary.get("successful_actions"),
+      "failed_actions":summary.get("failed_actions"),
+      "executed_actions":summary.get(
+          "executed_actions",summary.get("successful_actions")),
       "clipped_actions":summary.get("clipped_actions"),
+      "terminated":summary.get("terminated"),
+      "truncated":summary.get("truncated"),
+      "termination_reason":summary.get("termination_reason"),
       "physics_steps":summary.get("physics_steps"),
       "simulated_duration_s":summary.get("simulated_duration_s"),
       "chunk_count":len(boundaries),"tail_chunk_length":short_tail,
