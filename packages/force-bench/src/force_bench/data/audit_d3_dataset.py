@@ -116,8 +116,9 @@ def _sheet(episodes,camera,out,missing):
     canvas=Image.new("RGB",(640,240*((len(tiles)+1)//2)),"white")
     for i,im in enumerate(tiles): canvas.paste(im,((i%2)*320,(i//2)*240))
     canvas.save(out)
-def _closed_loop(paths):
+def _closed_loop(paths, episodes):
     result=[]; contact=[]; gripper=[]
+    expert_xyz=np.concatenate([np.asarray(ep["action_anchor_tcp_pose_world_xyzw"],float)[:,:3] for _,ep in episodes])
     for root in paths:
         root=Path(root); actions=root/"actions.jsonl"
         if not actions.exists():
@@ -126,9 +127,17 @@ def _closed_loop(paths):
         track=[r.get("tcp_tracking_position_error_m") for r in rows]
         inserted=[r.get("inserted") for r in rows]
         widths=[r.get("actual_gripper_width_m") for r in rows]
+        nearest=[]
+        for row in rows:
+            pose=row.get("tcp_after_world") or row.get("tcp_after_pose_world_xyzw")
+            if isinstance(pose,dict): pose=pose.get("pose_xyzw") or pose.get("value")
+            if pose is None: nearest.append(None); continue
+            xyz=np.asarray(pose,float).reshape(-1)[:3]
+            nearest.append(float(np.linalg.norm(expert_xyz-xyz,axis=1).min()*1000))
         result.append({"path":str(root),"action_count":len(rows),
           "tracking_error_mm":[None if x is None else 1000*float(x) for x in track],
-          "note":"physical quantities are reported separately; no mixed-unit distance"})
+          "expert_tcp_nearest_position_mm":nearest,
+          "note":"position, rotation and gripper distances remain separate; nearest distance is diagnostic, not causal"})
         for i in range(1,len(rows)):
             if inserted[i-1] is True and inserted[i] is False:
                 contact.append({"path":str(root),"action_index":i,
@@ -168,7 +177,7 @@ def main(argv=None):
     _json(out/"phase_coverage.json",phase)
     _sheet(episodes,"wrist",out/"wrist_contact_sheet.png",missing)
     _sheet(episodes,"fixed",out/"fixed_contact_sheet.png",missing)
-    shift,contact,gripper=_closed_loop(a.closed_loop)
+    shift,contact,gripper=_closed_loop(a.closed_loop,episodes)
     _json(out/"expert_vs_closed_loop.json",shift)
     _csv(out/"contact_loss_events.csv",contact)
     _csv(out/"gripper_open_events.csv",gripper)
