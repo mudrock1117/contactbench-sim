@@ -150,7 +150,9 @@ def test_teacher_forced_window_uses_dataset_action_encoding(
             }
 
     dataset = SimpleNamespace(
-        timing=SimpleNamespace(sampling_protocol=CAUSAL_PROTOCOL),
+        timing=SimpleNamespace(
+            observation_horizon=2,
+            sampling_protocol=CAUSAL_PROTOCOL),
         action_representation=representation,
         observation_representation=observation_representation,
         camera="wrist",
@@ -220,7 +222,9 @@ def test_teacher_forced_window_uses_dataset_action_encoding(
         if observation_representation == RELATIVE_OBSERVATION_REPRESENTATION
         else RELATIVE_OBSERVATION_REPRESENTATION)
     other_dataset = SimpleNamespace(
-        timing=SimpleNamespace(sampling_protocol=CAUSAL_PROTOCOL),
+        timing=SimpleNamespace(
+            observation_horizon=2,
+            sampling_protocol=CAUSAL_PROTOCOL),
         action_representation=representation,
         observation_representation=other_observation,
         camera="wrist",

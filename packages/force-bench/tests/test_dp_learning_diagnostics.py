@@ -236,6 +236,7 @@ class _Dataset:
         self.action_representation=ABSOLUTE_ACTION_REPRESENTATION
         self.observation_representation=observation_representation
         self.timing=SimpleNamespace(
+            observation_horizon=2,
             sampling_protocol="causal_v2_tolerant")
 
     def __len__(self):

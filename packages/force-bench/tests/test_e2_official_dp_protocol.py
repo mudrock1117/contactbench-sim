@@ -462,13 +462,14 @@ def test_b6_absolute_state_config_changes_only_observation_protocol():
     assert normalized_new==old_dict
 
 
-def test_b7_wide_crop_preset_isolated_from_b6_protocol():
+def test_b7_wide_crop_preset_isolated_from_b6_protocol(monkeypatch):
     from copy import deepcopy
     from pathlib import Path
 
     from omegaconf import OmegaConf
     from force_bench.dp.official import _checkpoint_contract
 
+    monkeypatch.setenv("TB_DP_EPISODE_ID","fixture_single_episode")
     config_dir=Path(__file__).parents[1]/"config"/"dp"
     b6=OmegaConf.load(
         config_dir/"official_allen_key_single_episode_absolute_state_v2.yaml")
@@ -518,17 +519,21 @@ def test_b7_wide_crop_preset_isolated_from_b6_protocol():
 
     b6_contract,_=_checkpoint_contract(b6)
     b7_contract,_=_checkpoint_contract(b7)
+    assert b6_contract["train_episode_id"]=="fixture_single_episode"
+    assert b7_contract["train_episode_id"]=="fixture_single_episode"
     assert b6_contract!=b7_contract
     assert b7_contract["visual_crop_shape"]==[216,288]
 
 
-def test_multi_episode_wide_crop_config_only_changes_scope_and_budget():
+def test_multi_episode_wide_crop_config_only_changes_scope_and_budget(
+        monkeypatch):
     from copy import deepcopy
     from pathlib import Path
 
     from omegaconf import OmegaConf
     from force_bench.dp.official import _checkpoint_contract
 
+    monkeypatch.setenv("TB_DP_EPISODE_ID","fixture_single_episode")
     config_dir=Path(__file__).parents[1]/"config"/"dp"
     single=OmegaConf.load(
         config_dir/"official_allen_key_single_episode_wide_crop_v2.yaml")
@@ -575,9 +580,14 @@ def test_multi_episode_wide_crop_config_only_changes_scope_and_budget():
     assert normalized==one
 
     single_contract,_=_checkpoint_contract(single)
-    multi_contract,_=_checkpoint_contract(multi)
-    assert single_contract!=multi_contract
-    assert multi_contract["training_scope"]==(
+    multi_contract_with_env,_=_checkpoint_contract(multi)
+    assert single_contract["train_episode_id"]=="fixture_single_episode"
+    assert multi_contract_with_env["train_episode_id"] is None
+    monkeypatch.delenv("TB_DP_EPISODE_ID")
+    multi_contract_without_env,_=_checkpoint_contract(multi)
+    assert multi_contract_without_env==multi_contract_with_env
+    assert single_contract!=multi_contract_with_env
+    assert multi_contract_with_env["training_scope"]==(
         "manifest_train_split_all_episodes")
 
 
@@ -743,30 +753,81 @@ def test_c2_obs4_dataset_history_padding_alignment_and_budget(
     OmegaConf.resolve(cfg)
     dataset=hydra.utils.instantiate(cfg.task.dataset,split="train")
     sample=dataset[0]
+    assert set(sample)=={"obs","action"}
     assert tuple(sample["obs"]["wrist_rgb"].shape)==(4,3,240,320)
     assert tuple(sample["obs"]["agent_pos"].shape)==(4,10)
     assert tuple(sample["action"].shape)==(16,10)
-    np.testing.assert_allclose(sample["timestamp"],sample["timestamp"][0])
-    np.testing.assert_array_equal(sample["state_source_indices"],[0,0,0,0])
+
+    # Audit metadata deliberately stays out of official model inputs.
+    def numeric_at(episode_index,anchor):
+        index=dataset.base.samples.index((episode_index,anchor))
+        return index,dataset._numeric_sample(index),dataset.base[index]
+    index0,numeric0,rgb0=numeric_at(0,0)
+    np.testing.assert_allclose(
+        numeric0["timestamp"],np.zeros(4),atol=1e-12)
+    np.testing.assert_array_equal(
+        numeric0["state_source_indices"],[0,0,0,0])
+    np.testing.assert_allclose(
+        rgb0["timestamp"],numeric0["timestamp"],atol=1e-12)
+    assert rgb0["rgb_valid"].all()
+    assert np.all(
+        rgb0["rgb_timestamp"]<=rgb0["timestamp"]+1e-12)
     torch.testing.assert_close(
         sample["obs"]["agent_pos"],
         sample["obs"]["agent_pos"][0].expand_as(
             sample["obs"]["agent_pos"]))
+
+    _,numeric1,rgb1=numeric_at(0,1)
+    _,numeric2,rgb2=numeric_at(0,2)
+    np.testing.assert_allclose(
+        numeric1["timestamp"],[0,0,0,1/12],atol=1e-12)
+    np.testing.assert_allclose(
+        numeric2["timestamp"],[0,0,1/12,2/12],atol=1e-12)
+    np.testing.assert_array_equal(
+        numeric1["state_source_indices"],[0,0,0,5])
+    np.testing.assert_array_equal(
+        numeric2["state_source_indices"],[0,0,5,10])
+    np.testing.assert_allclose(
+        rgb1["timestamp"],numeric1["timestamp"],atol=1e-12)
+    np.testing.assert_allclose(
+        rgb2["timestamp"],numeric2["timestamp"],atol=1e-12)
+    assert rgb1["rgb_valid"].all() and rgb2["rgb_valid"].all()
+    assert np.all(
+        rgb1["rgb_timestamp"]<=rgb1["timestamp"]+1e-12)
+    assert np.all(
+        rgb2["rgb_timestamp"]<=rgb2["timestamp"]+1e-12)
+
     offset=int(cfg.n_obs_steps)-1
     assert offset==3
-    assert sample["action_query_timestamp"][offset]==pytest.approx(
-        float(sample["timestamp"][-1]))
+    assert numeric0["action_query_timestamp"][offset]==pytest.approx(
+        float(numeric0["timestamp"][-1]))
     assert np.all(
-        sample["action_query_timestamp"][:offset]
-        <=float(sample["timestamp"][-1])+1e-12)
+        numeric0["action_query_timestamp"][:offset]
+        <=float(numeric0["timestamp"][-1])+1e-12)
+    assert numeric0["action_source_indices"][offset]==0
 
     item=dataset.base.episodes[0]
     later=_window(dataset,item,4,n_action_steps=8)
+    _,numeric4,rgb4=numeric_at(0,4)
+    np.testing.assert_allclose(
+        numeric4["timestamp"],[1/12,2/12,3/12,4/12],atol=1e-12)
+    np.testing.assert_array_equal(
+        numeric4["state_source_indices"],[5,10,15,20])
+    np.testing.assert_allclose(
+        rgb4["timestamp"],numeric4["timestamp"],atol=1e-12)
+    assert rgb4["rgb_valid"].all()
+    assert np.all(
+        rgb4["rgb_timestamp"]<=rgb4["timestamp"]+1e-12)
     np.testing.assert_allclose(
         np.diff(later["state_times"]),np.full(3,1.0/12.0),atol=1e-12)
     assert np.all(later["rgb_times"]<=later["state_times"]+1e-12)
     assert later["expert"].shape==(8,10)
     assert np.isclose(later["query"][0],later["state_times"][-1])
+    np.testing.assert_array_equal(
+        numeric4["action_source_indices"][3:11],
+        later["source_indices"])
+    np.testing.assert_allclose(
+        numeric4["action"][3:11],later["expert"],atol=1e-7)
     assert all(
         anchor+dataset.horizon<=len(
             dataset.base.episodes[episode_index]["policy_ticks"])
