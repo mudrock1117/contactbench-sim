@@ -88,7 +88,8 @@ def _complete_result(path,contract,strict):
     summary={"mode":contract["mode"],
              "prediction_horizon":contract["prediction_horizon"],
              "execution_horizon":contract["execution_horizon"],
-             "attempted_actions":877,"successful_actions":877,"failed_actions":0,\n             "executed_actions":877,"physics_steps":4385,
+             "attempted_actions":877,"successful_actions":877,"failed_actions":0,
+             "executed_actions":877,"physics_steps":4385,
              "evaluation":{"strict_success":strict}}
     (path/"summary.json").write_text(json.dumps(summary))
     (path/"actions.jsonl").write_text("")
@@ -115,7 +116,8 @@ def test_incomplete_result_is_not_resumable(tmp_path):
 
 def test_analysis_preserves_missing_physics_as_null_and_writes_contract_files(tmp_path):
     run=tmp_path/"run";run.mkdir()
-    summary={"attempted_actions":1,"successful_actions":1,"failed_actions":0,\n             "executed_actions":1,"clipped_actions":0,"physics_steps":5,
+    summary={"attempted_actions":1,"successful_actions":1,"failed_actions":0,
+             "executed_actions":1,"clipped_actions":0,"physics_steps":5,
              "simulated_duration_s":1/12,
              "evaluation":{"strict_success":None,"checks":{},
                            "failed_checks":[],"unsupported_checks":["probe"]}}
@@ -123,7 +125,8 @@ def test_analysis_preserves_missing_physics_as_null_and_writes_contract_files(tm
     (run/"actions.jsonl").write_text(json.dumps({
         "action_index":0,"chunk_start_index":0,
         "expert_anchor_tcp_world":np.eye(4).tolist(),
-        "actual_chunk_anchor_tcp_world":np.eye(4).tolist()})+"\n")
+        "actual_chunk_anchor_tcp_world":np.eye(4).tolist()})+"
+")
     (run/"allen_key_policy_evidence.json").write_text("{}")
     np.savez(run/"allen_key_physics_60hz.npz",timestamp=np.array([0.0]))
     entry={"seed":26,"split":"train","mode":PI05_EXPERT_RELATIVE_12HZ,
@@ -131,7 +134,8 @@ def test_analysis_preserves_missing_physics_as_null_and_writes_contract_files(tm
            "result_source":"executed","run_status":"complete_strict_fail",
            "result_path":str(run)}
     row=analyze_run(entry)
-    assert row["executed_actions"]==1\n    assert row["turned_deg"] is None
+    assert row["executed_actions"]==1
+    assert row["turned_deg"] is None
     assert row["peak_drive_torque_mNm"] is None
     assert {"screw_angle_rad","drive_torque_Nm","inserted"}<=set(row["missing_fields"])
     out=tmp_path/"batch"
