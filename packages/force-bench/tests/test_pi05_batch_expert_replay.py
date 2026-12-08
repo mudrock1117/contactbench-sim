@@ -57,7 +57,7 @@ def test_batch_effective_protocol_keeps_world_baseline_and_pi05_h32_e8():
     world=_effective("expert_world_target_12hz",_args())
     assert world==dict(prediction_horizon=16,execution_horizon=1,
                        observation_horizon=1)
-    for mode in MODES[1:]:
+    for mode in (value for value in MODES if "pi05_" in value):
         assert _effective(mode,_args())==dict(
             prediction_horizon=32,execution_horizon=8,observation_horizon=1)
 
@@ -125,8 +125,7 @@ def test_analysis_preserves_missing_physics_as_null_and_writes_contract_files(tm
     (run/"actions.jsonl").write_text(json.dumps({
         "action_index":0,"chunk_start_index":0,
         "expert_anchor_tcp_world":np.eye(4).tolist(),
-        "actual_chunk_anchor_tcp_world":np.eye(4).tolist()})+"
-")
+        "actual_chunk_anchor_tcp_world":np.eye(4).tolist()})+"\\n")
     (run/"allen_key_policy_evidence.json").write_text("{}")
     np.savez(run/"allen_key_physics_60hz.npz",timestamp=np.array([0.0]))
     entry={"seed":26,"split":"train","mode":PI05_EXPERT_RELATIVE_12HZ,
