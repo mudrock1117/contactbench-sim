@@ -15,8 +15,12 @@ class RelativeEEF10DActionAdapter:
         self.base=EndEffectorActionAdapter(rig,config)
         self.anchor=None
 
-    def set_chunk_anchor(self,timestamp=0.0):
-        self.anchor=FixedEEFChunkAnchor(self.base.actual_tcp_transform().copy(),float(timestamp))
+    def set_chunk_anchor(self,timestamp=0.0,world_from_tcp=None):
+        transform=(self.base.actual_tcp_transform() if world_from_tcp is None
+                   else np.asarray(world_from_tcp,dtype=np.float64))
+        if transform.shape!=(4,4) or not np.isfinite(transform).all():
+            raise ValueError("chunk anchor must be a finite world-from-TCP [4,4]")
+        self.anchor=FixedEEFChunkAnchor(transform.copy(),float(timestamp))
         return self.anchor
 
     def apply(self,action,*,control_dt):
