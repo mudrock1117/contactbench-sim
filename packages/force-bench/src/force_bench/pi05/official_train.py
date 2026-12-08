@@ -16,7 +16,7 @@ def main(argv=None):
     p.add_argument("--data", default=str(DEFAULT_DATA))
     p.add_argument("--model-root", default=str(DEFAULT_MODEL_ROOT))
     p.add_argument("--task", choices=("retrieve_card_from_deck", "tighten_screw_with_allen_key_from_table"), default="retrieve_card_from_deck")
-    p.add_argument("--split-manifest")
+    p.add_argument("--split-manifest")\n    p.add_argument("--policy-hz", type=int, choices=(12,24))
     p.add_argument("--resume", action="store_true")
     p.add_argument("--overwrite", action="store_true")
     a = p.parse_args(argv)
@@ -24,7 +24,7 @@ def main(argv=None):
     config = install_dataset_factory(make_config(
         a.profile, exp_name=a.exp_name, data_path=a.data,
         model_root=a.model_root, resume=a.resume, overwrite=a.overwrite,
-        task=a.task, split_manifest=a.split_manifest))
+        task=a.task, split_manifest=a.split_manifest, policy_hz=a.policy_hz))
     os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.90")
     os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", os.path.join(
         a.model_root, "cache", "jax"))
