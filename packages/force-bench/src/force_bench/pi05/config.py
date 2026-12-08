@@ -6,12 +6,13 @@ from pathlib import Path
 
 from .dataset import (
     ContactBenchInputs, ContactBenchOutputs, ContactBenchPi05Dataset,
-    PROMPT, ACTION_HORIZON, MODEL_ACTION_DIM)
+    PROMPT, TASK_SPECS, ACTION_REPRESENTATION, ACTION_HORIZON, MODEL_ACTION_DIM)
 from .official import activate_openpi
 
 DEFAULT_MODEL_ROOT = Path("/home/zdh/contactbench_models/pi05")
 DEFAULT_DATA = Path("outputs/datasets/card_multimodal_a4")
 ASSET_ID = "contactbench_card"
+ALLEN_KEY_ASSET_ID = "contactbench_allen_key"
 
 
 activate_openpi()
@@ -28,17 +29,21 @@ class ContactBenchDataFactory:
     data_path: str
     assets_dir: str
     prompt: str = PROMPT
+    task: str = "retrieve_card_from_deck"
+    asset_id: str = ASSET_ID
+    split_manifest: str | None = None
+    policy_hz: int = 24
 
     def create(self, assets_dirs, model_config):
         stats = None
-        path = Path(self.assets_dir) / ASSET_ID
+        path = Path(self.assets_dir) / self.asset_id
         try:
             stats = normalize.load(path)
         except FileNotFoundError:
             pass
         return openpi_config.DataConfig(
-            repo_id="contactbench/card_multimodal_a4",
-            asset_id=ASSET_ID,
+            repo_id=f"contactbench/{self.task}",
+            asset_id=self.asset_id,
             norm_stats=stats,
             data_transforms=transforms.Group(
                 inputs=[ContactBenchInputs(model_config.model_type)],
@@ -51,10 +56,14 @@ class ContactBenchDataFactory:
 
 
 def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
-                model_root=DEFAULT_MODEL_ROOT, resume=False, overwrite=False):
+                model_root=DEFAULT_MODEL_ROOT, resume=False, overwrite=False,
+                task="retrieve_card_from_deck", split_manifest=None):
     if profile not in ("smoke", "smoke_no_ema", "smoke_lora", "paper"):
         raise ValueError(
             "profile must be smoke, smoke_no_ema, smoke_lora, or paper")
+    if task not in TASK_SPECS:
+        raise ValueError(f"unsupported pi0.5 task {task!r}")
+    task_spec = TASK_SPECS[task]
     root = Path(model_root)
     smoke_like = profile != "paper"
     lora = profile == "smoke_lora"
@@ -72,7 +81,11 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
         weight_loader=weight_loaders.CheckpointWeightLoader(
             str(root / "pretrained" / "pi05_base" / "params")),
         data=ContactBenchDataFactory(
-            data_path=str(data_path), assets_dir=str(root / "assets")),
+            data_path=str(data_path), assets_dir=str(root / "assets"),
+            prompt=task_spec["prompt"], task=task,
+            asset_id=(ALLEN_KEY_ASSET_ID if task.startswith("tighten_screw") else ASSET_ID),
+            split_manifest=(None if split_manifest is None else str(split_manifest)),
+            policy_hz=int(task_spec["policy_hz"])),
         assets_base_dir=str(root / "assets"),
         checkpoint_base_dir=str(root / "checkpoints"),
         seed=0,
@@ -95,10 +108,16 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
         ema_decay=None if no_ema else 0.999,
         fsdp_devices=1,
         policy_metadata={
-            "task": "retrieve_card_from_deck",
-            "prompt": PROMPT,
-            "policy_hz": 24,
-            "action_semantics": "fixed_chunk_anchor_relative_eef_10d",
+            "task": task,
+            "prompt": task_spec["prompt"],
+            "policy_hz": int(task_spec["policy_hz"]),
+            "action_semantics": ACTION_REPRESENTATION,
+            "action_representation": ACTION_REPRESENTATION,
+            "camera": "wrist",
+            "camera_mask": {"base_0_rgb": False, "left_wrist_0_rgb": True, "right_wrist_0_rgb": False},
+            "training_split": "train",
+            "split_manifest": split_manifest,
+            "openpi_commit": "15a9616a00943ada6c20a0f158e3adb39df2ccac",
             "physical_action_dim": 10,
             "model_action_dim": 32,
         })
@@ -113,7 +132,10 @@ def install_dataset_factory(config):
     def create_torch_dataset(data_config, action_horizon, model_config):
         if int(action_horizon) != ACTION_HORIZON:
             raise ValueError("ContactBench pi0.5 requires action horizon 32")
-        return ContactBenchPi05Dataset(data_path, prompt=prompt)
+        return ContactBenchPi05Dataset(
+            data_path, prompt=prompt, task=config.data.task,
+            policy_hz=config.data.policy_hz,
+            split_manifest=config.data.split_manifest, split="train")
 
     data_loader.create_torch_dataset = create_torch_dataset
     return config
