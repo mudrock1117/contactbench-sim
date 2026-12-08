@@ -15,7 +15,7 @@ from force_bench.data.timebase import (
 from force_bench.policy.env import ClosedLoopPolicyEnv, PolicyEnvConfig
 from force_bench.policy.replay_protocol import (
     EXPERT_12HZ_MODES, EXPERT_RELATIVE_12HZ, EXPERT_WORLD_TARGET_12HZ,
-    PI05_EXPERT_RELATIVE_12HZ,
+    PI05_EXPERT_RELATIVE_12HZ, PI05_EXPERT_REFERENCE_ANCHOR_12HZ,
     ReplayCounters, chunk_plan, expert_action_10d, expert_policy_samples,
     replay_scene_plan)
 from force_bench.robot.eef_action import (
@@ -175,7 +175,8 @@ def main(argv=None):
         parser.error("--max-actions must be positive")
     if args.observation_horizon < 1:
         parser.error("--observation-horizon must be positive")
-    pi05_mode = args.mode == PI05_EXPERT_RELATIVE_12HZ
+    pi05_mode = args.mode in (
+        PI05_EXPERT_RELATIVE_12HZ, PI05_EXPERT_REFERENCE_ANCHOR_12HZ)
     prediction_horizon = (32 if pi05_mode else 16) if args.prediction_horizon is None else args.prediction_horizon
     execution_horizon = (8 if pi05_mode else 16) if args.execution_horizon is None else args.execution_horizon
     if prediction_horizon < 1 or not 1 <= execution_horizon <= prediction_horizon:
@@ -279,7 +280,11 @@ def main(argv=None):
                         expert_target=pose_xyzw_to_matrix(targets[row]),
                         gripper_width_m=widths[row])
                     for row in source])
-                env.replan(chunk)
+                diagnostic_anchor = (
+                    expert_anchor
+                    if args.mode == PI05_EXPERT_REFERENCE_ANCHOR_12HZ
+                    else None)
+                env.replan(chunk, diagnostic_anchor_world=diagnostic_anchor)
                 for offset in range(execute):
                     action_index=index+offset
                     source_index=int(source[offset])
@@ -310,6 +315,12 @@ def main(argv=None):
                             "chunk_offset":offset,
                             "expert_anchor_tcp_world":expert_anchor,
                             "actual_chunk_anchor_tcp_world":actual_anchor,
+                            "execution_chunk_anchor_tcp_world":(
+                                expert_anchor if diagnostic_anchor is not None
+                                else actual_anchor),
+                            "execution_anchor_source":(
+                                "expert_reference_oracle" if diagnostic_anchor is not None
+                                else "actual_tcp"),
                             "expert_target_tcp_world":pose_xyzw_to_matrix(
                                 targets[source_index]),
                             "raw_action_10d":chunk[offset],
