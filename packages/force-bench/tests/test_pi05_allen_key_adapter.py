@@ -20,7 +20,7 @@ def test_anchor_local_relative_action_roundtrip():
     # Translation is anchor-local, not target_world-anchor_world.
     assert not np.allclose(action[:3],target[:3,3]-anchor[:3,3])
 
-def test_allen_key_task_contract_is_12hz_and_official_lora(tmp_path):
+def test_allen_key_task_contract_is_24hz_and_official_lora(tmp_path):
     from force_bench.pi05.official import activate_openpi
     activate_openpi()
     from force_bench.pi05.config import make_config,ALLEN_KEY_ASSET_ID
@@ -33,7 +33,7 @@ def test_allen_key_task_contract_is_12hz_and_official_lora(tmp_path):
     assert cfg.model.action_expert_variant=="gemma_300m_lora"
     assert repr(cfg.freeze_filter)==repr(cfg.model.get_freeze_filter())
     assert cfg.data.asset_id==ALLEN_KEY_ASSET_ID
-    assert cfg.policy_metadata["policy_hz"]==12
+    assert cfg.policy_metadata["policy_hz"]==24
     assert cfg.policy_metadata["prompt"]=="tighten the screw with the Allen key."
     assert cfg.policy_metadata["action_representation"].startswith("fixed_chunk_anchor")
 
@@ -75,4 +75,15 @@ def test_d3_audit_source_seals_seed35_and_never_guesses_39d_offsets():
 def test_card_defaults_remain_24hz():
     from force_bench.pi05.dataset import TASK_SPECS
     assert TASK_SPECS["retrieve_card_from_deck"]["policy_hz"]==24
-    assert TASK_SPECS["tighten_screw_with_allen_key_from_table"]["policy_hz"]==12
+    assert TASK_SPECS["tighten_screw_with_allen_key_from_table"]["policy_hz"]==24
+
+
+def test_allen_key_legacy_12hz_assets_are_explicitly_isolated(tmp_path):
+    from force_bench.pi05.official import activate_openpi
+    activate_openpi()
+    from force_bench.pi05.config import (
+        ALLEN_KEY_ASSET_ID_12HZ, make_config)
+    cfg=make_config("smoke_lora",exp_name="legacy",model_root=tmp_path,
+        task="tighten_screw_with_allen_key_from_table",policy_hz=12)
+    assert cfg.policy_metadata["policy_hz"]==12
+    assert cfg.data.asset_id==ALLEN_KEY_ASSET_ID_12HZ
