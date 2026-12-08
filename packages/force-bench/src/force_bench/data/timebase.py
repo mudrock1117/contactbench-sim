@@ -62,6 +62,27 @@ class PolicyFrameScheduler:
         self.step = 0
 
 
+def causal_tolerance(source_timestamps, query_timestamps, *,
+                     protocol=CAUSAL_PROTOCOL):
+    """Shared numerical boundary tolerance for causal timestamp operations."""
+    source = np.asarray(source_timestamps, dtype=np.float64)
+    query = np.asarray(query_timestamps, dtype=np.float64)
+    if (source.ndim != 1 or query.ndim != 1 or len(source) == 0
+            or not np.isfinite(source).all() or not np.isfinite(query).all()
+            or (len(source) > 1 and not (np.diff(source) > 0).all())):
+        raise ValueError("timestamps must be finite increasing vectors")
+    if protocol == CAUSAL_PROTOCOL_LEGACY:
+        return 0.0
+    if protocol != CAUSAL_PROTOCOL:
+        raise ValueError(f"unknown sampling protocol {protocol!r}")
+    positive = np.diff(source)
+    interval = float(positive.min()) if len(positive) else 0.0
+    scale = max(1.0, float(np.max(np.abs(source))),
+                float(np.max(np.abs(query), initial=0.0)))
+    return max(32.0 * np.finfo(np.float64).eps * scale,
+               interval * 1.0e-6)
+
+
 def causal_indices(source_timestamps, query_timestamps, *,
                    protocol=CAUSAL_PROTOCOL):
     """Newest causally equivalent source sample for each query.
@@ -71,21 +92,7 @@ def causal_indices(source_timestamps, query_timestamps, *,
     """
     source = np.asarray(source_timestamps, dtype=np.float64)
     query = np.asarray(query_timestamps, dtype=np.float64)
-    if (source.ndim != 1 or query.ndim != 1 or len(source) == 0
-            or not np.isfinite(source).all() or not np.isfinite(query).all()
-            or (len(source) > 1 and not (np.diff(source) > 0).all())):
-        raise ValueError("timestamps must be finite increasing vectors")
-    if protocol == CAUSAL_PROTOCOL_LEGACY:
-        tolerance = 0.0
-    elif protocol == CAUSAL_PROTOCOL:
-        positive = np.diff(source)
-        interval = float(positive.min()) if len(positive) else 0.0
-        scale = max(1.0, float(np.max(np.abs(source))),
-                    float(np.max(np.abs(query), initial=0.0)))
-        tolerance = max(32.0 * np.finfo(np.float64).eps * scale,
-                        interval * 1.0e-6)
-    else:
-        raise ValueError(f"unknown sampling protocol {protocol!r}")
+    tolerance = causal_tolerance(source, query, protocol=protocol)
     indices = np.searchsorted(source, query + tolerance, side="right") - 1
     valid = indices >= 0
     if np.any(source[indices[valid]] > query[valid] + tolerance):
