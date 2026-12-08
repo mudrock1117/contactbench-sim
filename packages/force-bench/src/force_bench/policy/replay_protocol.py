@@ -12,7 +12,10 @@ from force_bench.robot.eef_action import encode_relative_eef
 
 EXPERT_RELATIVE_12HZ = "expert_relative_12hz"
 EXPERT_WORLD_TARGET_12HZ = "expert_world_target_12hz"
-EXPERT_12HZ_MODES = (EXPERT_RELATIVE_12HZ, EXPERT_WORLD_TARGET_12HZ)
+PI05_EXPERT_RELATIVE_12HZ = "pi05_expert_relative_12hz"
+EXPERT_12HZ_MODES = (
+    EXPERT_RELATIVE_12HZ, EXPERT_WORLD_TARGET_12HZ,
+    PI05_EXPERT_RELATIVE_12HZ)
 
 
 def expert_policy_samples(state_timestamps, time_config, *, max_actions=None):
@@ -33,7 +36,7 @@ def expert_policy_samples(state_timestamps, time_config, *, max_actions=None):
 def expert_action_10d(mode, *, actual_anchor, expert_anchor,
                       expert_target, gripper_width_m):
     """Encode diagnostic B/C targets for the common relative-EEF executor."""
-    if mode==EXPERT_RELATIVE_12HZ:
+    if mode in (EXPERT_RELATIVE_12HZ, PI05_EXPERT_RELATIVE_12HZ):
         anchor=expert_anchor
     elif mode==EXPERT_WORLD_TARGET_12HZ:
         anchor=actual_anchor
