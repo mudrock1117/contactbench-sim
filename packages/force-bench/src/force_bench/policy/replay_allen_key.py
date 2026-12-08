@@ -14,8 +14,10 @@ from force_bench.data.timebase import (
     CAUSAL_PROTOCOL, CAUSAL_PROTOCOLS, PolicyTimeConfig)
 from force_bench.policy.env import ClosedLoopPolicyEnv, PolicyEnvConfig
 from force_bench.policy.replay_protocol import (
-    EXPERT_12HZ_MODES, EXPERT_RELATIVE_12HZ, EXPERT_WORLD_TARGET_12HZ,
+    EXPERT_12HZ_MODES, EXPERT_24HZ_MODES, EXPERT_POLICY_MODES,
+    EXPERT_RELATIVE_12HZ, EXPERT_WORLD_TARGET_12HZ, EXPERT_WORLD_TARGET_24HZ,
     PI05_EXPERT_RELATIVE_12HZ, PI05_EXPERT_REFERENCE_ANCHOR_12HZ,
+    PI05_EXPERT_RELATIVE_24HZ, PI05_EXPERT_REFERENCE_ANCHOR_24HZ,
     ReplayCounters, chunk_plan, expert_action_10d, expert_policy_samples,
     replay_scene_plan)
 from force_bench.robot.eef_action import (
@@ -27,7 +29,7 @@ from force_bench.dp.diagnostics import (
 TASK = "tighten_screw_with_allen_key_from_table"
 MODES = (
     "joint_60hz", "eef_target_60hz", "eef_relative_12hz",
-    *EXPERT_12HZ_MODES)
+    *EXPERT_POLICY_MODES)
 
 
 def _pose_tracking(target,actual):
@@ -176,12 +178,15 @@ def main(argv=None):
     if args.observation_horizon < 1:
         parser.error("--observation-horizon must be positive")
     pi05_mode = args.mode in (
-        PI05_EXPERT_RELATIVE_12HZ, PI05_EXPERT_REFERENCE_ANCHOR_12HZ)
+        PI05_EXPERT_RELATIVE_12HZ, PI05_EXPERT_REFERENCE_ANCHOR_12HZ,
+        PI05_EXPERT_RELATIVE_24HZ, PI05_EXPERT_REFERENCE_ANCHOR_24HZ)
     prediction_horizon = (32 if pi05_mode else 16) if args.prediction_horizon is None else args.prediction_horizon
     execution_horizon = (8 if pi05_mode else 16) if args.execution_horizon is None else args.execution_horizon
     if prediction_horizon < 1 or not 1 <= execution_horizon <= prediction_horizon:
         parser.error("horizons require 1 <= execution <= prediction")
-    if args.mode in (EXPERT_RELATIVE_12HZ, EXPERT_WORLD_TARGET_12HZ) and execution_horizon != 1:
+    if args.mode in (
+            EXPERT_RELATIVE_12HZ, EXPERT_WORLD_TARGET_12HZ,
+            EXPERT_WORLD_TARGET_24HZ) and execution_horizon != 1:
         parser.error("legacy expert diagnostic modes require --execution-horizon 1")
     if pi05_mode and (prediction_horizon != 32 or args.observation_horizon != 1):
         parser.error("pi0.5 replay requires prediction horizon 32 and observation horizon 1")
@@ -192,8 +197,9 @@ def main(argv=None):
     if args.mode != "joint_60hz":
         _required_eef(ep)
     plan = replay_scene_plan(ep.metadata, BY_NAME[TASK])
-    relative_mode = args.mode == "eef_relative_12hz" or args.mode in EXPERT_12HZ_MODES
-    hz = 12.0 if relative_mode else 60.0
+    relative_mode = args.mode == "eef_relative_12hz" or args.mode in EXPERT_POLICY_MODES
+    hz = (24.0 if args.mode in EXPERT_24HZ_MODES
+          else 12.0 if relative_mode else 60.0)
     action_type = (
         "joint_position" if args.mode == "joint_60hz"
         else "eef_relative_10d" if relative_mode
@@ -262,7 +268,7 @@ def main(argv=None):
             targets = ep["action_tcp_target_world_xyzw"]
             widths = ep["action_gripper_width_m"]
             replay_mode = (
-                args.mode if args.mode in EXPERT_12HZ_MODES
+                args.mode if args.mode in EXPERT_POLICY_MODES
                 else EXPERT_RELATIVE_12HZ)
             total = len(ticks)
             for index, predicted, execute in chunk_plan(
@@ -282,7 +288,9 @@ def main(argv=None):
                     for row in source])
                 diagnostic_anchor = (
                     expert_anchor
-                    if args.mode == PI05_EXPERT_REFERENCE_ANCHOR_12HZ
+                    if args.mode in (
+                        PI05_EXPERT_REFERENCE_ANCHOR_12HZ,
+                        PI05_EXPERT_REFERENCE_ANCHOR_24HZ)
                     else None)
                 env.replan(chunk, diagnostic_anchor_world=diagnostic_anchor)
                 for offset in range(execute):
@@ -385,6 +393,8 @@ def main(argv=None):
             "execution_horizon": (
                 execution_horizon if relative_mode else 1),
             "sampling_protocol": args.sampling_protocol,
+            "policy_hz": hz,
+            "physics_hz": float(env.rig.fps),
             "physics_steps": physics_steps,
             "simulated_duration_s": policy_duration,
             "terminated": bool(terminated),
