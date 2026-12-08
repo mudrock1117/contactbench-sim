@@ -69,6 +69,8 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
     policy_hz = int(task_spec["policy_hz"] if policy_hz is None else policy_hz)
     if task.startswith("tighten_screw") and policy_hz not in (12,24):
         raise ValueError("Allen Key pi0.5 policy_hz must be 24 or legacy 12")
+    if task == "retrieve_card_from_deck" and policy_hz != 24:
+        raise ValueError("Card pi0.5 remains fixed at 24 Hz")
     root = Path(model_root)
     smoke_like = profile != "paper"
     lora = profile == "smoke_lora"
