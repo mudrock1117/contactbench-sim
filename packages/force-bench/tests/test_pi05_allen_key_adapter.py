@@ -1,0 +1,67 @@
+"""Static/CPU contracts for D3 audit and Allen Key official pi0.5 adapter."""
+from pathlib import Path
+import numpy as np
+import pytest
+from force_bench.robot.eef_action import encode_relative_eef,decode_relative_eef
+
+def test_anchor_local_relative_action_roundtrip():
+    anchor=np.eye(4); anchor[:3,3]=[.3,-.2,.5]
+    theta=.4
+    anchor[:3,:3]=[[np.cos(theta),-np.sin(theta),0],
+                   [np.sin(theta),np.cos(theta),0],[0,0,1]]
+    relative=np.eye(4); relative[:3,3]=[.01,.02,-.03]
+    target=anchor@relative
+    action=encode_relative_eef(anchor,target,.031)
+    decoded,width=decode_relative_eef(anchor,action)
+    np.testing.assert_allclose(decoded,target,atol=1e-6)
+    assert width==pytest.approx(.031)
+    # Translation is anchor-local, not target_world-anchor_world.
+    assert not np.allclose(action[:3],target[:3,3]-anchor[:3,3])
+
+def test_allen_key_task_contract_is_12hz_and_official_lora(tmp_path):
+    pytest.importorskip("openpi")
+    from force_bench.pi05.config import make_config,ALLEN_KEY_ASSET_ID
+    cfg=make_config("smoke_lora",exp_name="ak",data_path="d",
+        model_root=tmp_path,task="tighten_screw_with_allen_key_from_table",
+        split_manifest="split.json")
+    assert cfg.model.pi05 and cfg.model.action_dim==32
+    assert cfg.model.action_horizon==32
+    assert cfg.model.paligemma_variant=="gemma_2b_lora"
+    assert cfg.model.action_expert_variant=="gemma_300m_lora"
+    assert cfg.freeze_filter==cfg.model.get_freeze_filter()
+    assert cfg.data.asset_id==ALLEN_KEY_ASSET_ID
+    assert cfg.policy_metadata["policy_hz"]==12
+    assert cfg.policy_metadata["prompt"]=="tighten the screw with the Allen key."
+    assert cfg.policy_metadata["action_representation"].startswith("fixed_chunk_anchor")
+
+def test_missing_camera_masks_do_not_claim_valid_images():
+    pytest.importorskip("openpi")
+    from force_bench.pi05.dataset import ContactBenchInputs,ALLEN_KEY_PROMPT
+    from openpi.models import model
+    x=ContactBenchInputs(model.ModelType.PI05)({
+      "wrist_rgb":np.zeros((240,320,3),np.uint8),
+      "state":np.zeros(10,np.float32),
+      "actions":np.zeros((32,10),np.float32),"prompt":ALLEN_KEY_PROMPT})
+    assert x["image_mask"]["left_wrist_0_rgb"]
+    assert not x["image_mask"]["base_0_rgb"]
+    assert not x["image_mask"]["right_wrist_0_rgb"]
+
+def test_no_openpi_delta_actions_in_contactbench_factory(tmp_path):
+    pytest.importorskip("openpi")
+    from force_bench.pi05.config import make_config
+    cfg=make_config("smoke_lora",exp_name="ak",model_root=tmp_path,
+       task="tighten_screw_with_allen_key_from_table")
+    data=cfg.data.create(cfg.assets_dirs,cfg.model)
+    assert "DeltaActions" not in [type(x).__name__ for x in data.data_transforms.inputs]
+
+def test_d3_audit_source_seals_seed35_and_never_guesses_39d_offsets():
+    source=(Path(__file__).parents[1]/"src"/"force_bench"/"data"/"audit_d3_dataset.py").read_text()
+    assert "26 <= int(seed) <= 34" in source
+    assert "seed35_read" in source
+    assert "observation field mapping" in source
+    assert "observations"][18" not in source
+
+def test_card_defaults_remain_24hz():
+    from force_bench.pi05.dataset import TASK_SPECS
+    assert TASK_SPECS["retrieve_card_from_deck"]["policy_hz"]==24
+    assert TASK_SPECS["tighten_screw_with_allen_key_from_table"]["policy_hz"]==12
