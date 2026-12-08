@@ -164,7 +164,8 @@ def main(argv=None):
     if {r["seed"] for r in records}!={*range(26,35)}:
         missing.append({"field":"expected seeds","reason":"manifest does not select exactly 26..34"})
     with (out/"episode_identity.csv").open("w",newline="",encoding="utf-8") as f:
-        w=csv.DictWriter(f,fieldnames=list(records[0])); w.writeheader(); w.writerows(records)
+        fields=sorted({key for row in records for key in row})
+        w=csv.DictWriter(f,fieldnames=fields); w.writeheader(); w.writerows(records)
     initial={"episodes":records}
     _json(out/"initial_state_statistics.json",initial)
     diversity=[]
