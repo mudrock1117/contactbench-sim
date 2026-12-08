@@ -64,6 +64,11 @@ def _parse_import(value):
     if mode not in MODES: raise ValueError(f"unsupported imported mode {mode}")
     return int(seed),mode,Path(path).resolve()
 
+def _write_manifest(root,entries):
+    (root/"batch_manifest.json").write_text(
+        json.dumps({"version":VERSION,"entries":entries},indent=2,
+                   allow_nan=False)+"\n")
+
 def main(argv=None):
     p=argparse.ArgumentParser()
     p.add_argument("--data",required=True);p.add_argument("--split-manifest",required=True)
@@ -86,8 +91,10 @@ def main(argv=None):
     if a.prediction_horizon!=32 or a.execution_horizon!=8 or a.observation_horizon!=1:
         raise ValueError("pi0.5 relative protocols require H32/E8/O1")
     episodes=_load_manifest(a.data,a.split_manifest,a.seeds)
-    imports={(_parse_import(x)[0],_parse_import(x)[1]):_parse_import(x)[2]
-             for x in a.import_result}
+    parsed_imports=[_parse_import(value) for value in a.import_result]
+    imports={(seed,mode):path for seed,mode,path in parsed_imports}
+    if len(imports)!=len(parsed_imports):
+        raise ValueError("duplicate --import-result seed/mode pair")
     root=Path(a.output);root.mkdir(parents=True,exist_ok=True)
     entries=[];failed=[]
     for seed in a.seeds:
@@ -110,11 +117,13 @@ def main(argv=None):
             entries.append({**contract,"result_path":str(imported),
                 "result_source":"imported_unverified_code_identity",
                 "run_status":"complete_unverified"})
+            _write_manifest(root,entries)
             continue
         valid,status=_complete(output,contract)
         if a.resume and valid:
             entries.append({**contract,"result_path":str(output),
                             "result_source":"resumed","run_status":status})
+            _write_manifest(root,entries)
             continue
         if a.resume and output.exists() and status=="incompatible_config":
             raise RuntimeError(f"{output}: incompatible existing run; refusing reuse")
@@ -147,9 +156,10 @@ def main(argv=None):
                "returncode":result.returncode}
         entries.append(entry)
         if not valid: failed.append(entry)
-        (root/"batch_manifest.json").write_text(
-            json.dumps({"version":VERSION,"entries":entries},indent=2)+"\n")
-    (root/"failed_runs.json").write_text(json.dumps(failed,indent=2)+"\n")
+        _write_manifest(root,entries)
+    _write_manifest(root,entries)
+    (root/"failed_runs.json").write_text(
+        json.dumps(failed,indent=2,allow_nan=False)+"\n")
     from force_bench.pi05.analyze_expert_replay import analyze_batch
     analyze_batch(root,entries)
     return 0 if not failed else 1
