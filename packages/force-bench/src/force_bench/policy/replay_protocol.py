@@ -14,13 +14,20 @@ EXPERT_RELATIVE_12HZ = "expert_relative_12hz"
 EXPERT_WORLD_TARGET_12HZ = "expert_world_target_12hz"
 PI05_EXPERT_RELATIVE_12HZ = "pi05_expert_relative_12hz"
 PI05_EXPERT_REFERENCE_ANCHOR_12HZ = "pi05_expert_reference_anchor_12hz"
+EXPERT_WORLD_TARGET_24HZ = "expert_world_target_24hz"
+PI05_EXPERT_RELATIVE_24HZ = "pi05_expert_relative_24hz"
+PI05_EXPERT_REFERENCE_ANCHOR_24HZ = "pi05_expert_reference_anchor_24hz"
 EXPERT_12HZ_MODES = (
     EXPERT_RELATIVE_12HZ, EXPERT_WORLD_TARGET_12HZ,
     PI05_EXPERT_RELATIVE_12HZ, PI05_EXPERT_REFERENCE_ANCHOR_12HZ)
+EXPERT_24HZ_MODES = (
+    EXPERT_WORLD_TARGET_24HZ, PI05_EXPERT_RELATIVE_24HZ,
+    PI05_EXPERT_REFERENCE_ANCHOR_24HZ)
+EXPERT_POLICY_MODES = EXPERT_12HZ_MODES + EXPERT_24HZ_MODES
 
 
 def expert_policy_samples(state_timestamps, time_config, *, max_actions=None):
-    """Return one shared causal source grid for both 12 Hz expert controls."""
+    """Return the shared causal source grid for the configured policy rate."""
     ticks=policy_action_ticks(state_timestamps,time_config)
     if max_actions is not None:
         if int(max_actions)<1:
@@ -37,13 +44,15 @@ def expert_policy_samples(state_timestamps, time_config, *, max_actions=None):
 def expert_action_10d(mode, *, actual_anchor, expert_anchor,
                       expert_target, gripper_width_m):
     """Encode diagnostic B/C targets for the common relative-EEF executor."""
-    if mode in (EXPERT_RELATIVE_12HZ, PI05_EXPERT_RELATIVE_12HZ,
-                PI05_EXPERT_REFERENCE_ANCHOR_12HZ):
+    if mode in (
+            EXPERT_RELATIVE_12HZ, PI05_EXPERT_RELATIVE_12HZ,
+            PI05_EXPERT_REFERENCE_ANCHOR_12HZ,
+            PI05_EXPERT_RELATIVE_24HZ, PI05_EXPERT_REFERENCE_ANCHOR_24HZ):
         anchor=expert_anchor
-    elif mode==EXPERT_WORLD_TARGET_12HZ:
+    elif mode in (EXPERT_WORLD_TARGET_12HZ, EXPERT_WORLD_TARGET_24HZ):
         anchor=actual_anchor
     else:
-        raise ValueError(f"unsupported expert 12 Hz mode {mode!r}")
+        raise ValueError(f"unsupported expert policy mode {mode!r}")
     return encode_relative_eef(
         np.asarray(anchor,float),np.asarray(expert_target,float),
         float(gripper_width_m))
