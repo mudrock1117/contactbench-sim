@@ -10,7 +10,8 @@ def _angle(a,b):
     return float(np.degrees(np.arccos(np.clip((np.trace(r)-1)/2,-1,1))))
 def _audit(dataset,limit):
     rows=[]
-    for i in range(min(len(dataset),limit)):
+    count=len(dataset) if limit is None else min(len(dataset),limit)
+    for i in range(count):
         x=dataset[i]; actions=np.asarray(x["actions"],float)
         base,ep,window=dataset.action_window_metadata(i)
         anchor_s=window.anchor_timestamp
@@ -47,7 +48,7 @@ def main(argv=None):
     p=argparse.ArgumentParser()
     p.add_argument("data");p.add_argument("--split-manifest",required=True)
     p.add_argument("--split",choices=("train","validation"),default="train")
-    p.add_argument("--limit",type=int,default=64);p.add_argument("--output",required=True)
+    p.add_argument("--limit",type=int);p.add_argument("--output",required=True)
     p.add_argument("--export-actions")
     a=p.parse_args(argv)
     ds=ContactBenchPi05Dataset(a.data,task="tighten_screw_with_allen_key_from_table",
@@ -75,7 +76,8 @@ def main(argv=None):
       "samples":rows}
     Path(a.output).write_text(json.dumps(report,indent=2,allow_nan=False),encoding="utf-8")
     if a.export_actions:
-        arrays=[np.asarray(ds[i]["actions"],np.float32) for i in range(min(len(ds),a.limit))]
+        count=len(ds) if a.limit is None else min(len(ds),a.limit)
+        arrays=[np.asarray(ds[i]["actions"],np.float32) for i in range(count)]
         np.savez_compressed(a.export_actions,actions=np.asarray(arrays),
             note=np.asarray("diagnostic expert commands only; replay through physics, never state injection"))
     return 0
