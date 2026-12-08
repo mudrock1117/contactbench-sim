@@ -111,7 +111,7 @@ def test_incomplete_result_is_not_resumable(tmp_path):
                        PI05_EXPERT_RELATIVE_12HZ,_args())
     run=tmp_path/"run";run.mkdir()
     (run/"batch_run_config.json").write_text(json.dumps(contract))
-    assert _complete(run,contract)==(False,"incomplete")
+    assert _complete(run,contract)==(False,"incomplete_output")
 
 
 def test_analysis_preserves_missing_physics_as_null_and_writes_contract_files(tmp_path):
