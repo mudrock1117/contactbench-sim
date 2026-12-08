@@ -261,8 +261,7 @@ def main(argv=None):
             targets = ep["action_tcp_target_world_xyzw"]
             widths = ep["action_gripper_width_m"]
             replay_mode = (
-                EXPERT_WORLD_TARGET_12HZ
-                if args.mode == EXPERT_WORLD_TARGET_12HZ
+                args.mode if args.mode in EXPERT_12HZ_MODES
                 else EXPERT_RELATIVE_12HZ)
             total = len(ticks)
             for index, predicted, execute in chunk_plan(
@@ -303,6 +302,7 @@ def main(argv=None):
                             "expert_source_index":source_index,
                             "expert_source_timestamp":float(
                                 transition_times[source_index]),
+                            "expert_query_timestamp":float(ticks[action_index]),
                             "timestamp_lag_s":float(
                                 ticks[action_index]
                                 -transition_times[source_index]),
