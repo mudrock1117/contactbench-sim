@@ -12,7 +12,8 @@ from .official import activate_openpi
 DEFAULT_MODEL_ROOT = Path("/home/zdh/contactbench_models/pi05")
 DEFAULT_DATA = Path("outputs/datasets/card_multimodal_a4")
 ASSET_ID = "contactbench_card"
-ALLEN_KEY_ASSET_ID = "contactbench_allen_key"
+ALLEN_KEY_ASSET_ID = "contactbench_allen_key_24hz"
+ALLEN_KEY_ASSET_ID_12HZ = "contactbench_allen_key_12hz"
 
 
 activate_openpi()
@@ -57,13 +58,17 @@ class ContactBenchDataFactory:
 
 def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
                 model_root=DEFAULT_MODEL_ROOT, resume=False, overwrite=False,
-                task="retrieve_card_from_deck", split_manifest=None):
+                task="retrieve_card_from_deck", split_manifest=None,
+                policy_hz=None):
     if profile not in ("smoke", "smoke_no_ema", "smoke_lora", "paper"):
         raise ValueError(
             "profile must be smoke, smoke_no_ema, smoke_lora, or paper")
     if task not in TASK_SPECS:
         raise ValueError(f"unsupported pi0.5 task {task!r}")
     task_spec = TASK_SPECS[task]
+    policy_hz = int(task_spec["policy_hz"] if policy_hz is None else policy_hz)
+    if task.startswith("tighten_screw") and policy_hz not in (12,24):
+        raise ValueError("Allen Key pi0.5 policy_hz must be 24 or legacy 12")
     root = Path(model_root)
     smoke_like = profile != "paper"
     lora = profile == "smoke_lora"
@@ -83,9 +88,10 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
         data=ContactBenchDataFactory(
             data_path=str(data_path), assets_dir=str(root / "assets"),
             prompt=task_spec["prompt"], task=task,
-            asset_id=(ALLEN_KEY_ASSET_ID if task.startswith("tighten_screw") else ASSET_ID),
+            asset_id=((ALLEN_KEY_ASSET_ID if policy_hz == 24 else ALLEN_KEY_ASSET_ID_12HZ)
+                      if task.startswith("tighten_screw") else ASSET_ID),
             split_manifest=(None if split_manifest is None else str(split_manifest)),
-            policy_hz=int(task_spec["policy_hz"])),
+            policy_hz=policy_hz),
         assets_base_dir=str(root / "assets"),
         checkpoint_base_dir=str(root / "checkpoints"),
         seed=0,
@@ -110,13 +116,19 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
         policy_metadata={
             "task": task,
             "prompt": task_spec["prompt"],
-            "policy_hz": int(task_spec["policy_hz"]),
+            "policy_hz": policy_hz,
+            "physics_hz": 60,
+            "prediction_horizon": ACTION_HORIZON,
+            "observation_horizon": 1,
+            "sampling_protocol": "causal_v2_tolerant",
             "action_semantics": ACTION_REPRESENTATION,
             "action_representation": ACTION_REPRESENTATION,
             "camera": "wrist",
             "camera_mask": {"base_0_rgb": False, "left_wrist_0_rgb": True, "right_wrist_0_rgb": False},
             "training_split": "train",
             "split_manifest": split_manifest,
+            "dataset_identity": f"{task}:{Path(data_path)}",
+            "split_manifest_identity": None if split_manifest is None else str(split_manifest),
             "openpi_commit": "15a9616a00943ada6c20a0f158e3adb39df2ccac",
             "physical_action_dim": 10,
             "model_action_dim": 32,
