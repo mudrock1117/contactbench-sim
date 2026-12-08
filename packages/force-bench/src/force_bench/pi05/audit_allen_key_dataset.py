@@ -12,12 +12,10 @@ def _audit(dataset,limit):
     rows=[]
     for i in range(min(len(dataset),limit)):
         x=dataset[i]; actions=np.asarray(x["actions"],float)
-        base=dataset.base[i]; ep=dataset.episodes[str(base["episode_id"])]
-        anchor_s=float(np.asarray(base["timestamp"])[-1])
-        times=np.asarray(ep["timestamps"][:-1],float)
-        q=anchor_s+np.arange(ACTION_HORIZON)/dataset.policy_hz
-        idx=np.searchsorted(times,q,side="right")-1
-        anchor_i=int(idx[0]); anchor=pose_xyzw_to_matrix(
+        base,ep,window=dataset.action_window_metadata(i)
+        anchor_s=window.anchor_timestamp
+        idx=window.source_indices
+        anchor_i=window.anchor_index; anchor=pose_xyzw_to_matrix(
             ep["action_anchor_tcp_pose_world_xyzw"][anchor_i])
         pe=[]; re=[]; ge=[]
         replay=[]
@@ -34,7 +32,16 @@ def _audit(dataset,limit):
           rotation_max_deg=max(re),gripper_max_mm=max(ge),
           action_shape=list(actions.shape),state_shape=list(np.asarray(x["state"]).shape),
           image_shape=list(np.asarray(x["wrist_rgb"]).shape),
-          prompt=x["prompt"],source_indices=idx.tolist()))
+          prompt=x["prompt"],source_indices=idx.tolist(),
+          source_timestamps=window.source_timestamps.tolist(),
+          query_timestamps=window.query_timestamps.tolist(),
+          anchor_index=window.anchor_index,
+          repeated_source_count=window.repeated_source_count,
+          legacy_searchsorted_indices=window.legacy_searchsorted_indices.tolist(),
+          legacy_index_difference_count=int(np.sum(
+              idx!=window.legacy_searchsorted_indices)),
+          legacy_index_difference_positions=np.flatnonzero(
+              idx!=window.legacy_searchsorted_indices).tolist()))
     return rows
 def main(argv=None):
     p=argparse.ArgumentParser()
@@ -55,7 +62,17 @@ def main(argv=None):
       "translation_frame":"anchor local coordinates from inv(T_world_anchor) @ T_world_target",
       "rotation_frame":"anchor-relative; first two columns column-major",
       "gripper":"absolute total width in metres",
-      "delta_actions_applied":False,"samples":rows}
+      "delta_actions_applied":False,
+      "sampling_protocol":"causal_v2_tolerant",
+      "mathematical_roundtrip_metrics":{
+        "translation":"decoded target versus recorded target, millimetres",
+        "rotation":"geodesic angle, degrees",
+        "gripper":"absolute-width error, millimetres"},
+      "sampling_index_metrics":{
+        "source_indices":"actual training causal_indices",
+        "legacy_searchsorted_indices":"old zero-tolerance audit only",
+        "legacy_index_difference_count":"sampling mismatch, not transform error"},
+      "samples":rows}
     Path(a.output).write_text(json.dumps(report,indent=2,allow_nan=False),encoding="utf-8")
     if a.export_actions:
         arrays=[np.asarray(ds[i]["actions"],np.float32) for i in range(min(len(ds),a.limit))]
