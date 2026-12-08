@@ -48,7 +48,9 @@ def main(argv=None):
     p=argparse.ArgumentParser()
     p.add_argument("data");p.add_argument("--split-manifest",required=True)
     p.add_argument("--split",choices=("train","validation"),default="train")
-    p.add_argument("--policy-hz",type=int,choices=(12,24),default=24)\n    p.add_argument("--limit",type=int);p.add_argument("--output",required=True)
+    p.add_argument("--policy-hz", type=int, choices=(12, 24), default=24)
+    p.add_argument("--limit", type=int)
+    p.add_argument("--output", required=True)
     p.add_argument("--export-actions")
     a=p.parse_args(argv)
     ds=ContactBenchPi05Dataset(a.data,task="tighten_screw_with_allen_key_from_table",
