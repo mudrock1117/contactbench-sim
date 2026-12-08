@@ -13,7 +13,7 @@ from force_bench.policy.evaluation import CardRetrievalPolicyEvaluator, AllenKey
 from force_bench.robot.eef_action import pose_xyzw_to_matrix, relative_eef_history
 
 
-def _request(conn, observation):
+def _request(conn, observation, policy_hz):
     rgb = np.asarray(observation["rgb"], np.uint8)
     if rgb.shape != (3, 240, 320) or not bool(observation["rgb_valid"]):
         raise RuntimeError("pi0.5 requires one valid causal wrist RGB frame")
@@ -23,7 +23,7 @@ def _request(conn, observation):
     width = float(observation["robot_joint_position"][7:9].sum())
     state = relative_eef_history(
         pose[None], np.asarray([width]), pose)[0].astype(np.float32)
-    send_arrays(conn, {"rgb_wrist": rgb, "state": state})
+    send_arrays(conn, {"rgb_wrist": rgb, "state": state,\n                       "policy_hz": np.asarray(policy_hz, np.int32)})
     response = receive_arrays(conn)
     if "error" in response:
         raise RuntimeError(bytes(np.asarray(response["error"], np.uint8)).decode())
@@ -38,14 +38,16 @@ def main(argv=None):
     p.add_argument("--scene", choices=("retrieve_card_from_deck", "tighten_screw_with_allen_key_from_table"), default="retrieve_card_from_deck")
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8767)
-    p.add_argument("--execution-horizon", type=int, default=8)
+    p.add_argument("--execution-horizon", type=int, default=8)\n    p.add_argument("--policy-hz", type=int, choices=(12,24))
     p.add_argument("--max-fast-steps", type=int)
     p.add_argument("--time-limit-s", type=float, choices=(60.0, 80.0), default=60.0)
     p.add_argument("--strict-qa", action="store_true")
     a = p.parse_args(argv)
     if not 1 <= a.execution_horizon <= 32:
         raise ValueError("execution_horizon must be in [1,32]")
-    policy_hz = 12 if a.scene == "tighten_screw_with_allen_key_from_table" else 24
+    policy_hz = 24 if a.policy_hz is None else int(a.policy_hz)
+    if a.scene == "retrieve_card_from_deck" and policy_hz != 24:
+        raise ValueError("Card pi0.5 remains fixed at 24 Hz")
     max_steps = a.max_fast_steps if a.max_fast_steps is not None else int(round(a.time_limit_s * policy_hz))
     timing = PolicyTimeConfig(
         physics_hz=60, policy_hz=policy_hz,
@@ -55,7 +57,7 @@ def main(argv=None):
     env = ClosedLoopPolicyEnv(
         a.scene, evaluator=evaluator,
         config=PolicyEnvConfig(
-            control_hz=policy_hz, visual_mode="wrist", rgb_fps=12,
+            control_hz=policy_hz, visual_mode="wrist", rgb_fps=24,
             rgb_width=320, rgb_height=240, observation_horizon=1,
             action_type="eef_relative_10d", include_tactile=False,
             time_config=timing, max_steps=max_steps,
@@ -66,7 +68,7 @@ def main(argv=None):
     try:
         observation = env.reset()
         while not env.done and executed < max_steps:
-            actions = _request(conn, observation)
+            actions = _request(conn, observation, policy_hz)
             env.replan(actions)
             replans += 1
             for _ in range(min(a.execution_horizon, max_steps - executed)):
