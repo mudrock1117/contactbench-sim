@@ -9,10 +9,21 @@ from .config import (ASSET_ID, ALLEN_KEY_ASSET_ID, ALLEN_KEY_ASSET_ID_12HZ,
 from .official import activate_openpi
 
 
-def _validate_stats(checkpoint, asset_id=ASSET_ID):
+def _validate_stats(checkpoint, asset_id=ASSET_ID, expected_policy_hz=None):
     activate_openpi()
     from openpi.shared import normalize
-    stats = normalize.load(Path(checkpoint) / "assets" / asset_id)
+    asset_path = Path(checkpoint) / "assets" / asset_id
+    stats = normalize.load(asset_path)
+    protocol_path = asset_path / "contactbench_protocol.json"
+    if expected_policy_hz == 24 and not protocol_path.exists():
+        raise ValueError("24 Hz checkpoint normalization lacks protocol metadata")
+    if protocol_path.exists():
+        protocol = json.loads(protocol_path.read_text())
+        if (expected_policy_hz is not None and
+                int(protocol.get("policy_hz",-1)) != int(expected_policy_hz)):
+            raise ValueError(
+                f"normalization policy_hz mismatch: expected {expected_policy_hz}, "
+                f"found {protocol.get('policy_hz')}")
     expected = {"state": 10, "actions": 10}
     for key, width in expected.items():
         if key not in stats:
@@ -39,7 +50,7 @@ def load_policy(config_profile, checkpoint, *, device=None,
     resolved_hz = int(config.policy_metadata["policy_hz"])
     asset_id = ((ALLEN_KEY_ASSET_ID if resolved_hz == 24 else ALLEN_KEY_ASSET_ID_12HZ)
                 if task.startswith("tighten_screw") else ASSET_ID)
-    stats = _validate_stats(checkpoint, asset_id)
+    stats = _validate_stats(checkpoint, asset_id, resolved_hz)
     policy = policy_config.create_trained_policy(
         config, checkpoint,
         default_prompt=config.data.prompt,
