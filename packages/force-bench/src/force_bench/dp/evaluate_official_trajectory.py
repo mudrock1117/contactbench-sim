@@ -30,11 +30,14 @@ def _select_episode(dataset, selector):
     return matches[0]
 
 
-def _window(dataset,item,anchor_index):
+def _window(dataset,item,anchor_index,n_action_steps=8):
     episode=item["episode"]; ticks=item["policy_ticks"]
-    if anchor_index<0 or anchor_index+7>=len(ticks):
+    history_steps=int(dataset.timing.observation_horizon)
+    n_action_steps=int(n_action_steps)
+    if anchor_index<0 or anchor_index+n_action_steps>len(ticks):
         raise IndexError("diagnostic action window crosses episode boundary")
-    history_indices=np.asarray([max(0,anchor_index-1),anchor_index])
+    history_indices=np.maximum(
+        np.arange(anchor_index-history_steps+1,anchor_index+1),0)
     state_t=ticks[history_indices]
     source_t=episode["timestamps"][:-1]
     hidx=causal_indices(
@@ -47,7 +50,7 @@ def _window(dataset,item,anchor_index):
     widths=np.asarray(episode["action_anchor_gripper_width_m"])[hidx]
     agent=encode_eef_observation_history(
         dataset.observation_representation,poses,widths,anchor)
-    query=ticks[anchor_index:anchor_index+8]
+    query=ticks[anchor_index:anchor_index+n_action_steps]
     aidx=causal_indices(
         source_t,query,protocol=dataset.timing.sampling_protocol)
     expert=np.stack([encode_eef_action(
@@ -62,6 +65,7 @@ def _window(dataset,item,anchor_index):
         raise ValueError("diagnostic window has no causal wrist RGB history")
     rgb=np.asarray(aligned["frames"],np.uint8)
     return {"rgb":rgb,"agent":agent,"expert":expert,"query":query,
+            "state_times":state_t,
             "source_indices":aidx,"source_times":source_t[aidx],
             "rgb_times":aligned["timestamps"],"anchor":anchor}
 
@@ -88,10 +92,10 @@ def main(argv=None):
     workspace=workspace_from_yaml(args.config)
     n_obs_steps=int(workspace.cfg.n_obs_steps)
     n_action_steps=int(workspace.cfg.n_action_steps)
-    if n_obs_steps != 2 or n_action_steps != 8:
+    if n_obs_steps not in (2,4) or n_action_steps != 8:
         raise ValueError(
-            "this evaluator currently requires the pinned official "
-            "2-observation/8-executable-action protocol; got "
+            "this evaluator supports explicit 2- or 4-observation histories "
+            "with the pinned 8-executable-action protocol; got "
             f"n_obs_steps={n_obs_steps}, n_action_steps={n_action_steps}")
     payload=workspace.load_checkpoint(path=args.checkpoint,map_location=args.device)
     checkpoint_state=validate_checkpoint_contract(
@@ -120,7 +124,7 @@ def main(argv=None):
 
     rows=[]; windows=[]
     for window_number,anchor_index in enumerate(anchors):
-        sample=_window(dataset,item,anchor_index)
+        sample=_window(dataset,item,anchor_index,n_action_steps)
         observation={
             "wrist_rgb":torch.from_numpy(sample["rgb"]).float().unsqueeze(0).to(args.device)/255.0,
             "agent_pos":torch.from_numpy(sample["agent"]).unsqueeze(0).to(args.device)}
@@ -165,6 +169,7 @@ def main(argv=None):
             "rgb":tensor_summary(sample["rgb"]),
             "agent_pos":tensor_summary(sample["agent"]),
             "expert_actions":tensor_summary(sample["expert"]),
+            "history_timestamps":sample["state_times"].tolist(),
             "rgb_timestamps":sample["rgb_times"].tolist(),
             "summary":errors["summary"],"per_action":per_action})
 
@@ -182,6 +187,7 @@ def main(argv=None):
             "closed_loop":False,
             "evaluation_protocol":"official_executable_slice",
             "n_obs_steps":n_obs_steps,"n_action_steps":n_action_steps,
+            "executable_slice":[n_obs_steps-1,n_obs_steps-1+n_action_steps],
             "checkpoint_path":str(Path(args.checkpoint).resolve()),
             "device":str(args.device),"seed":int(args.seed),
             "start_time_s":float(args.start_time),

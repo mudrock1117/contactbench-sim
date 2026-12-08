@@ -39,7 +39,8 @@ class InferenceClient:
 
     def predict(self, proprio, images, *, seed=None, return_details=False,
                 task_name=None, action_representation=None,
-                observation_representation=None):
+                observation_representation=None,
+                expected_observation_horizon=None):
         payload = {"proprio": np.asarray(proprio, dtype=np.float32)}
         payload.update({f"rgb_{name}": np.asarray(value, dtype=np.uint8)
                         for name, value in images.items()})
@@ -52,6 +53,9 @@ class InferenceClient:
         if observation_representation is not None:
             payload["expected_observation_representation"] = np.frombuffer(
                 str(observation_representation).encode(), dtype=np.uint8)
+        if expected_observation_horizon is not None:
+            payload["expected_observation_horizon"] = np.asarray(
+                int(expected_observation_horizon), dtype=np.int64)
         if seed is not None:
             payload["diagnostic_seed"] = np.asarray(int(seed), dtype=np.int64)
         if return_details:
@@ -79,6 +83,14 @@ class InferenceClient:
                 f"inference response observation representation "
                 f"{actual_observation!r} != expected "
                 f"{str(observation_representation)!r}")
+        if expected_observation_horizon is not None:
+            actual_horizon = (
+                int(response["observation_horizon"].item())
+                if "observation_horizon" in response else None)
+            if actual_horizon != int(expected_observation_horizon):
+                raise RuntimeError(
+                    f"inference response observation horizon {actual_horizon!r} "
+                    f"!= expected {int(expected_observation_horizon)}")
         if not return_details:
             return actions
         result = dict(response)

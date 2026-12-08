@@ -78,6 +78,15 @@ def main(argv=None):
                                 f"checkpoint observation representation "
                                 f"{observation_representation!r} cannot serve "
                                 f"{requested_observation!r}")
+                        requested_horizon=(
+                            int(request["expected_observation_horizon"].item())
+                            if "expected_observation_horizon" in request
+                            else None)
+                        if (requested_horizon is not None
+                                and requested_horizon!=obs_steps):
+                            raise ValueError(
+                                f"checkpoint observation horizon {obs_steps} "
+                                f"cannot serve {requested_horizon}")
                         raw_image=np.asarray(request["rgb_wrist"])
                         raw_agent=np.asarray(request["proprio"])
                         if raw_image.shape!=(obs_steps,*image_shape):
@@ -102,7 +111,9 @@ def main(argv=None):
                                 action_representation.encode(),dtype=np.uint8),
                             "observation_representation":np.frombuffer(
                                 observation_representation.encode(),
-                                dtype=np.uint8)}
+                                dtype=np.uint8),
+                            "observation_horizon":np.asarray(
+                                obs_steps,dtype=np.int64)}
                         if bool(request.get("return_details",np.asarray(False)).item()):
                             response["action_pred"]=result["action_pred"][0].cpu().numpy()
                             response["model_sha256"]=np.frombuffer(

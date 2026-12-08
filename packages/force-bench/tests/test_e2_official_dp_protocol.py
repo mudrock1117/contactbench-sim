@@ -669,3 +669,153 @@ def test_multi_episode_preset_uses_manifest_train_split_despite_stale_filter(
     assert budget["configured_target_global_step"]==expected_batches*24
     assert budget["target_global_step_24_complete_epochs"]==(
         expected_batches*24)
+
+
+
+def test_c2_obs4_preset_only_changes_history_and_identity():
+    from copy import deepcopy
+    from pathlib import Path
+    from omegaconf import OmegaConf
+    from force_bench.dp.official import _checkpoint_contract
+
+    root=Path(__file__).parents[1]/"config"/"dp"
+    obs2=OmegaConf.to_container(OmegaConf.load(
+        root/"official_allen_key_multi_episode_wide_crop_v2.yaml"),resolve=False)
+    obs4=OmegaConf.to_container(OmegaConf.load(
+        root/"official_allen_key_multi_episode_wide_crop_obs4_v2.yaml"),resolve=False)
+    assert obs2["n_obs_steps"]==2
+    assert obs4["n_obs_steps"]==4
+    assert obs4["dataset_obs_steps"]==4
+    assert obs4["task"]["dataset"]["observation_horizon"]==4
+    assert obs4["horizon"]==16 and obs4["n_action_steps"]==8
+    assert obs4["training"]["num_epochs"]==24
+    assert obs4["training"]["gradient_accumulate_every"]==1
+    assert obs4["training"]["resume"] is False
+    assert obs4["task"]["dataset"]["episode_id"] is None
+    assert obs2["policy"]["crop_shape"]==obs4["policy"]["crop_shape"]==[216,288]
+    assert obs2["shape_meta"]==obs4["shape_meta"]
+    assert obs2["optimizer"]==obs4["optimizer"]
+    assert obs2["ema"]==obs4["ema"]
+    assert obs2["multi_run"]["run_dir"]!=obs4["multi_run"]["run_dir"]
+    normalized=deepcopy(obs4)
+    for key in ("name","exp_name","logging","multi_run"):
+        normalized[key]=deepcopy(obs2[key])
+    normalized["n_obs_steps"]=2
+    normalized["dataset_obs_steps"]=2
+    normalized["task"]["dataset"]["observation_horizon"]=2
+    normalized["contactbench_contract"].pop("n_obs_steps")
+    normalized["contactbench_contract"].pop("observation_history_span_s")
+    assert normalized==obs2
+    c2,_=_checkpoint_contract(OmegaConf.create(obs2))
+    c4,_=_checkpoint_contract(OmegaConf.create(obs4))
+    assert c2!=c4
+    assert c4["n_obs_steps"]==4
+
+
+def test_c2_obs4_dataset_history_padding_alignment_and_budget(
+        tmp_path,monkeypatch):
+    hydra=pytest.importorskip("hydra")
+    from omegaconf import OmegaConf
+    from force_bench.dp.audit_official_dataset import _summary,_training_budget
+    from force_bench.dp.evaluate_official_trajectory import _window
+
+    train=[_official_episode(tmp_path,f"seed{seed}",seed)
+           for seed in range(26,34)]
+    validation=_official_episode(tmp_path,"seed34",34)
+    test_episode=_official_episode(tmp_path,"seed35",35)
+    def entry(path):
+        metadata=json.loads((path/"metadata.json").read_text())
+        return {"path":path.name,"episode_id":metadata["episode_id"],
+                "seed":metadata["seed"]}
+    manifest=tmp_path/"obs4_split.json"
+    manifest.write_text(json.dumps({
+        "version":1,"task":"tighten_screw_with_allen_key_from_table",
+        "splits":{"train":[entry(path) for path in train],
+                  "validation":[entry(validation)],
+                  "test":[entry(test_episode)]}}))
+    monkeypatch.setenv("TB_DP_DATA",str(tmp_path))
+    monkeypatch.setenv("TB_DP_SPLIT_MANIFEST",str(manifest))
+    monkeypatch.setenv("TB_DP_EPISODE_ID","must_not_leak")
+
+    config_dir=__import__("pathlib").Path(__file__).parents[1]/"config"/"dp"
+    cfg=OmegaConf.load(
+        config_dir/"official_allen_key_multi_episode_wide_crop_obs4_v2.yaml")
+    OmegaConf.resolve(cfg)
+    dataset=hydra.utils.instantiate(cfg.task.dataset,split="train")
+    sample=dataset[0]
+    assert tuple(sample["obs"]["wrist_rgb"].shape)==(4,3,240,320)
+    assert tuple(sample["obs"]["agent_pos"].shape)==(4,10)
+    assert tuple(sample["action"].shape)==(16,10)
+    np.testing.assert_allclose(sample["timestamp"],sample["timestamp"][0])
+    np.testing.assert_array_equal(sample["state_source_indices"],[0,0,0,0])
+    torch.testing.assert_close(
+        sample["obs"]["agent_pos"],
+        sample["obs"]["agent_pos"][0].expand_as(
+            sample["obs"]["agent_pos"]))
+    offset=int(cfg.n_obs_steps)-1
+    assert offset==3
+    assert sample["action_query_timestamp"][offset]==pytest.approx(
+        float(sample["timestamp"][-1]))
+    assert np.all(
+        sample["action_query_timestamp"][:offset]
+        <=float(sample["timestamp"][-1])+1e-12)
+
+    item=dataset.base.episodes[0]
+    later=_window(dataset,item,4,n_action_steps=8)
+    np.testing.assert_allclose(
+        np.diff(later["state_times"]),np.full(3,1.0/12.0),atol=1e-12)
+    assert np.all(later["rgb_times"]<=later["state_times"]+1e-12)
+    assert later["expert"].shape==(8,10)
+    assert np.isclose(later["query"][0],later["state_times"][-1])
+    assert all(
+        anchor+dataset.horizon<=len(
+            dataset.base.episodes[episode_index]["policy_ticks"])
+        for episode_index,anchor in dataset.base.samples)
+
+    summary=_summary(dataset)
+    assert summary["observation_horizon"]==4
+    assert summary["history_span_s"]==pytest.approx(0.25)
+    assert summary["first_history_source_indices"]==[0,0,0,0]
+    assert summary["executable_action_offset"]==3
+    assert summary["decision_time_s"]==pytest.approx(
+        summary["executable_action_time_s"])
+    budget=_training_budget(cfg,dataset)
+    assert budget["configured_target_global_step"]==(
+        budget["dataloader_batches_per_epoch"]*24)
+    assert dataset.get_validation_dataset().episode_id_filter is None
+
+
+def test_c2_online_history_updates_each_policy_tick_and_rejects_mismatch():
+    from types import SimpleNamespace
+    from force_bench.dp.run_official_closed_loop import _validated_history
+    from force_bench.policy.env import ClosedLoopPolicyEnv
+
+    env=object.__new__(ClosedLoopPolicyEnv)
+    env.config=SimpleNamespace(
+        observation_horizon=4,action_type="eef_absolute_10d")
+    first={"timestamp":np.float64(0.0)}
+    env._history=[first]
+    padded=env._with_history(first)["history"]
+    assert [float(row["timestamp"]) for row in padded]==[0.0]*4
+    env._history=[
+        {"timestamp":np.float64(value)}
+        for value in (0.0,1/12,2/12,3/12)]
+    history=env._with_history(env._history[-1])["history"]
+    validated=_validated_history(history,4,12)
+    assert np.diff([row["timestamp"] for row in validated]).tolist()==pytest.approx(
+        [1/12]*3)
+    assert validated[-1]["timestamp"]-validated[0]["timestamp"]==pytest.approx(0.25)
+    with pytest.raises(ValueError,match="expected 4"):
+        _validated_history(validated[-2:],4,12)
+    with pytest.raises(ValueError,match="causal"):
+        _validated_history([
+            {"timestamp":0.0},{"timestamp":1/12},
+            {"timestamp":0.01},{"timestamp":2/12}],4,12)
+
+
+def test_c2_official_action_slice_uses_obs4_current_decision_offset():
+    from force_bench.dp.diagnostics import official_executable_slice
+    prediction=np.arange(16*10,dtype=np.float32).reshape(1,16,10)
+    executable=official_executable_slice(
+        prediction,n_obs_steps=4,n_action_steps=8)
+    np.testing.assert_array_equal(executable,prediction[:,3:11])

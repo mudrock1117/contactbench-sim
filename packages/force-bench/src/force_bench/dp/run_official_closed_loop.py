@@ -34,6 +34,25 @@ def validate_execution_horizon(value):
     return value
 
 
+def _validated_history(history, expected_steps, policy_hz):
+    """Validate a causal per-policy-tick history without padding/truncating it."""
+    expected_steps=int(expected_steps)
+    if len(history)!=expected_steps:
+        raise ValueError(
+            f"online history has {len(history)} observations, expected "
+            f"{expected_steps}")
+    timestamps=np.asarray([row["timestamp"] for row in history],dtype=np.float64)
+    if not np.isfinite(timestamps).all():
+        raise ValueError("online history timestamps must be finite")
+    delta=np.diff(timestamps)
+    policy_dt=1.0/float(policy_hz)
+    tolerance=max(1e-12,policy_dt*1e-8)
+    if np.any(delta < -tolerance) or np.any(delta > policy_dt+tolerance):
+        raise ValueError(
+            "online history must be causal and updated once per policy tick")
+    return history
+
+
 def _diagnostic_writer(path):
     return None if path is None else ClosedLoopDiagnosticWriter(path)
 
@@ -65,6 +84,8 @@ def main(argv=None):
         default=RELATIVE_OBSERVATION_REPRESENTATION)
     p.add_argument("--policy-hz",type=float,choices=(12.0,),default=12.0,
                    help="must match official B1 training config")
+    p.add_argument("--observation-horizon",type=int,choices=(2,4),default=2,
+                   help="must match checkpoint n_obs_steps; no silent padding or truncation")
     p.add_argument("--diagnostics-dir",
                    help="optional read-only evidence output; disabled by default")
     p.add_argument("--inference-seed",type=int,
@@ -74,7 +95,7 @@ def main(argv=None):
         a.execution_horizon=validate_execution_horizon(a.execution_horizon)
     except ValueError as error:
         p.error(str(error))
-    timing=PolicyTimeConfig(60,a.policy_hz,2,16)
+    timing=PolicyTimeConfig(60,a.policy_hz,a.observation_horizon,16)
     evaluator=(CardRetrievalPolicyEvaluator()
                if a.scene=="retrieve_card_from_deck" else None)
     action_type=("eef_absolute_10d"
@@ -82,7 +103,7 @@ def main(argv=None):
                  else "eef_relative_10d")
     env=ClosedLoopPolicyEnv(a.scene,evaluator=evaluator,
         config=PolicyEnvConfig(control_hz=a.policy_hz,visual_mode="wrist",rgb_fps=a.policy_hz,
-        rgb_width=320,rgb_height=240,observation_horizon=2,action_type=action_type,
+        rgb_width=320,rgb_height=240,observation_horizon=a.observation_horizon,action_type=action_type,
         time_config=timing,max_steps=a.max_steps,
         enable_task_physics=(a.enable_task_physics or a.strict_qa),
         enable_strict_qa=a.strict_qa))
@@ -92,7 +113,9 @@ def main(argv=None):
         obs=env.reset()
         client=InferenceClient(a.host,a.port)
         while not env.done:
-            history=obs["history"]; images=np.stack([x["rgb"] for x in history])
+            history=_validated_history(
+                obs["history"],a.observation_horizon,a.policy_hz)
+            images=np.stack([x["rgb"] for x in history])
             anchor_before_request=env.tcp_adapter.actual_tcp_transform().copy()
             history_poses=np.stack([
                 pose_xyzw_to_matrix(x["tcp_pose_world_xyzw"])
@@ -103,7 +126,7 @@ def main(argv=None):
             agent=encode_eef_observation_history(
                 a.observation_representation,history_poses,
                 history_widths,anchor_before_request)
-            if agent.shape!=(2,10) or not np.isfinite(agent).all():
+            if agent.shape!=(a.observation_horizon,10) or not np.isfinite(agent).all():
                 raise ValueError(
                     f"invalid online agent_pos {agent.shape}")
             width_before=float(obs["robot_joint_position"][7:9].sum())
@@ -112,7 +135,8 @@ def main(argv=None):
             chunk,request_elapsed=timed_prediction(
                 client,agent,{"wrist":images},seed=seed,task_name=a.scene,
                 action_representation=a.action_representation,
-                observation_representation=a.observation_representation)
+                observation_representation=a.observation_representation,
+                expected_observation_horizon=a.observation_horizon)
             if chunk.shape!=(8,10) or not np.isfinite(chunk).all():
                 raise ValueError(f"official predict_action must return [8,10], got {chunk.shape}")
             if writer is not None:
@@ -168,6 +192,7 @@ def main(argv=None):
             evaluation_context="final")
         print(json.dumps({"steps":steps,"replans":replans,
                           "execution_horizon":a.execution_horizon,
+                          "observation_horizon":a.observation_horizon,
                           "action_representation":a.action_representation,
                           "evaluation":evaluation}),flush=True)
     finally:

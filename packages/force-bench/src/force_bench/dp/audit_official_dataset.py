@@ -43,6 +43,11 @@ def _summary(dataset, *, include_numeric=True):
         "dataset_identity":dataset.dataset_identity,
         "rgb_camera":dataset.camera,
         "policy_hz":dataset.timing.policy_hz,
+        "observation_horizon":dataset.timing.observation_horizon,
+        "history_span_s":(
+            (dataset.timing.observation_horizon-1)
+            /dataset.timing.policy_hz),
+        "history_boundary_padding":"repeat_first_causal_observation",
         "sampling_protocol":dataset.timing.sampling_protocol,
         "action_representation":dataset.action_representation,
         "observation_representation":dataset.observation_representation,
@@ -51,6 +56,14 @@ def _summary(dataset, *, include_numeric=True):
         rows=[dataset._numeric_sample(i) for i in range(len(dataset))]
         actions=np.concatenate([row["action"] for row in rows])
         states=np.concatenate([row["agent_pos"] for row in rows])
+        first=rows[0]
+        last=rows[-1]
+        offset=int(dataset.timing.observation_horizon)-1
+        if not np.isclose(
+                first["action_query_timestamp"][offset],
+                first["timestamp"][-1]):
+            raise RuntimeError(
+                "first executable action is not aligned to decision time")
         result.update(
             action_shape=list(rows[0]["action"].shape),
             agent_pos_shape=list(rows[0]["agent_pos"].shape),
@@ -58,6 +71,18 @@ def _summary(dataset, *, include_numeric=True):
             action_max=actions.max(axis=0).tolist(),
             agent_pos_min=states.min(axis=0).tolist(),
             agent_pos_max=states.max(axis=0).tolist(),
+            first_history_timestamps=first["timestamp"].tolist(),
+            first_history_source_indices=(
+                first["state_source_indices"].tolist()),
+            last_history_timestamps=last["timestamp"].tolist(),
+            last_history_source_indices=(
+                last["state_source_indices"].tolist()),
+            first_action_query_timestamps=(
+                first["action_query_timestamp"].tolist()),
+            executable_action_offset=offset,
+            executable_action_time_s=float(
+                first["action_query_timestamp"][offset]),
+            decision_time_s=float(first["timestamp"][-1]),
             finite=bool(
                 np.isfinite(actions).all() and np.isfinite(states).all()),
             rgb_streams_valid=all(
@@ -109,6 +134,8 @@ def _model_summary(workspace):
         if "croprandomizer" in type(module).__name__.lower()]
     if not crop_modules:
         raise RuntimeError("official model has no CropRandomizer")
+    obs_feature_dim=getattr(model,"obs_feature_dim",None)
+    n_obs_steps=int(workspace.cfg.n_obs_steps)
     return {
         "model_class":type(model).__name__,
         "parameter_count":int(sum(
@@ -116,6 +143,12 @@ def _model_summary(workspace):
         "trainable_parameter_count":int(sum(
             parameter.numel() for parameter in model.parameters()
             if parameter.requires_grad)),
+        "n_obs_steps":n_obs_steps,
+        "single_observation_feature_dim":(
+            None if obs_feature_dim is None else int(obs_feature_dim)),
+        "global_condition_dim":(
+            None if obs_feature_dim is None
+            else int(obs_feature_dim)*n_obs_steps),
         "crop_modules":crop_modules}
 
 
