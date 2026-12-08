@@ -18,7 +18,8 @@ def main(argv=None):
     p.add_argument("--model-root", default=str(DEFAULT_MODEL_ROOT))
     p.add_argument("--device", default=None)
     p.add_argument("--task", choices=("retrieve_card_from_deck", "tighten_screw_with_allen_key_from_table"), default="retrieve_card_from_deck")
-    p.add_argument("--split-manifest")\n    p.add_argument("--policy-hz", type=int, choices=(12,24))
+    p.add_argument("--split-manifest")
+    p.add_argument("--policy-hz", type=int, choices=(12,24))
     p.add_argument("--split", choices=("train","validation"), default="train")
     a = p.parse_args(argv)
     _, policy = load_policy(
