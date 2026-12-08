@@ -125,7 +125,7 @@ def test_analysis_preserves_missing_physics_as_null_and_writes_contract_files(tm
     (run/"actions.jsonl").write_text(json.dumps({
         "action_index":0,"chunk_start_index":0,
         "expert_anchor_tcp_world":np.eye(4).tolist(),
-        "actual_chunk_anchor_tcp_world":np.eye(4).tolist()})+"\\n")
+        "actual_chunk_anchor_tcp_world":np.eye(4).tolist()})+"\n")
     (run/"allen_key_policy_evidence.json").write_text("{}")
     np.savez(run/"allen_key_physics_60hz.npz",timestamp=np.array([0.0]))
     entry={"seed":26,"split":"train","mode":PI05_EXPERT_RELATIVE_12HZ,
