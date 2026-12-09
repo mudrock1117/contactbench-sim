@@ -22,8 +22,8 @@ from pathlib import Path
 DEFAULT_SCAN_ROOTS = ("packages", "scripts", "configs")
 EXCLUDED_PARTS = frozenset({
     ".git", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".venv",
-    "__pycache__", "build", "cache", "checkpoints", "data", "datasets",
-    "dist", "models", "outputs", "third_party", "venv",
+    "__pycache__", "build", "checkpoints", "datasets",
+    "dist", "outputs", "third_party", "venv",
 })
 CONFLICT_MARKERS = ("<<<<<<<", "=======", ">>>>>>>")
 RUFF_BASE_CODES = ("E9", "F63", "F7", "F82")
