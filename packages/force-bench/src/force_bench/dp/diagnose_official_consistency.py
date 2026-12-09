@@ -5,7 +5,6 @@ import argparse
 import json
 
 import numpy as np
-import torch
 from .diagnostics import (
     action_error, model_state_fingerprint, predict_with_seed, tensor_summary)
 from .official import validate_checkpoint_contract, workspace_from_yaml
@@ -37,8 +36,9 @@ def main(argv=None):
     checkpoint_state=validate_checkpoint_contract(
         workspace.cfg,payload,workspace=workspace)
     policy=(getattr(workspace,"ema_model",None) or workspace.model).to(args.device).eval()
-    action_representation=action_representation_from_contract(
-        workspace.cfg.get("contactbench_contract",{}))
+    contract=workspace.cfg.get("contactbench_contract",{})
+    action_representation=action_representation_from_contract(contract)
+    observation_representation=observation_representation_from_contract(contract)
     dataset=instantiate_evaluation_dataset(
         workspace.cfg.task.dataset,args.split)
     item=dataset[args.index]
