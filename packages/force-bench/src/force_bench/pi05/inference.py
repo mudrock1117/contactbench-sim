@@ -90,7 +90,7 @@ def _validate_stats(
 def load_policy(config_profile, checkpoint, *, device=None,
                 data_path=DEFAULT_DATA, model_root=DEFAULT_MODEL_ROOT,
                 task="retrieve_card_from_deck", split_manifest=None, policy_hz=None):
-    root = activate_openpi()
+    activate_openpi()
     from openpi.policies import policy_config
     profile = str(config_profile)
     config = make_config(
