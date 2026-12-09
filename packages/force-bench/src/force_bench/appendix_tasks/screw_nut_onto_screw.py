@@ -185,7 +185,6 @@ def main():
     for s in plan:
         if s["kind"] == "stroke":
             strokes_m |= (t_a >= s["t0"]) & (t_a < s["t1"])
-    still = t_a >= t_plan + T_RETREAT
     z_rel = float(np.median(z_a[(t_a >= t_plan - 0.3) & (t_a < t_plan)]))
     crit = {
         "held_in_hand_at_start": {

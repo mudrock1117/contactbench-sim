@@ -4,8 +4,7 @@ import numpy as np
 import pytest
 
 from force_bench.dp.diagnostics import (
-    ClosedLoopDiagnosticWriter, action_error, official_executable_slice,
-    physical_snapshot, require_finite, rotation_geodesic_deg)
+    action_error, official_executable_slice, physical_snapshot, require_finite)
 from force_bench.dp.run_official_closed_loop import (
     _close_resources, _diagnostic_writer)
 

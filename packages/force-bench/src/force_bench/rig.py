@@ -23,8 +23,6 @@ from __future__ import annotations
 import json
 import os
 
-from pathlib import Path
-
 import numpy as np
 import trimesh
 import warp as wp
@@ -32,7 +30,7 @@ import warp as wp
 import newton
 
 from force_bench.probes import ForceProbe
-from force_bench.robot.franka import FrankaIK, add_franka, down_grasp_quat
+from force_bench.robot.franka import FrankaIK, add_franka
 from force_bench.paths import OUTPUT_DIR
 from force_bench.qa import RolloutQA
 from force_bench.recorder import RolloutRecorder

@@ -1,7 +1,6 @@
 """Write a real-image GelSight Mini left/right contact sheet for visual inspection."""
 from __future__ import annotations
 import argparse
-from pathlib import Path
 import numpy as np
 
 def main():

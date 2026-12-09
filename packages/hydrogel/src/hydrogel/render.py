@@ -152,7 +152,6 @@ class TaximRenderer:
 
     def _device_tables(self):
         if getattr(self, "_dev", None) is None:
-            f32 = lambda a: wp.array(np.ascontiguousarray(a, dtype=np.float32))
             self._dev = dict(
                 grad_r=wp.array(np.ascontiguousarray(self.grad_r, dtype=np.float32), dtype=wp.float32),
                 grad_g=wp.array(np.ascontiguousarray(self.grad_g, dtype=np.float32), dtype=wp.float32),

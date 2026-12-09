@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import torch
 
 from force_bench.data.dataset import EpisodeWindowDataset, WindowSpec
 from force_bench.data.episode import EpisodeWriter

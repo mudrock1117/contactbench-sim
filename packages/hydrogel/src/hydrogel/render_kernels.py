@@ -47,7 +47,6 @@ def raycast_height(
 def blur_h(src: wp.array2d(dtype=wp.float32), radius: int, sigma: float,
            dst: wp.array2d(dtype=wp.float32)):
     i, j = wp.tid()
-    h = src.shape[0]
     w = src.shape[1]
     acc = float(0.0)
     wsum = float(0.0)

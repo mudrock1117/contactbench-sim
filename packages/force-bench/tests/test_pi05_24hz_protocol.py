@@ -2,8 +2,6 @@
 from types import SimpleNamespace
 
 import numpy as np
-import pytest
-
 from force_bench.data.timebase import PolicyFrameScheduler, PolicyTimeConfig
 from force_bench.pi05.action_protocol import sample_action_window
 from force_bench.pi05.batch_expert_replay import (

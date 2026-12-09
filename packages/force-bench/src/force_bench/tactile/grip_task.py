@@ -45,7 +45,6 @@ os.environ.setdefault("TB_COLLIDE_SUBSTEP", "1")
 import numpy as np
 import warp as wp
 
-import newton
 
 from force_bench.robot.franka import down_grasp_quat
 from force_bench.tactile.rig import GelSightRig
@@ -137,8 +136,6 @@ def build_object(rig, gel_cfg):
     object description (type/params/body) and ``width`` the extent along the
     finger-closing axis (world y at yaw 0).
     """
-
-    import json
 
     b = rig.builder
     if GS_OBJ in ("box", "sphere", "rcube"):

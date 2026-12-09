@@ -32,17 +32,14 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton.geometry import HydroelasticSDF
-
 from force_bench.rig import Rig
 from hydrogel.sensor import (
     GelSightConfig,
     HydroelasticGelSight,
     attach_gelsight_pad,
-    make_gel_shape_config,
 )
 from hydrogel.sensor import (  # re-exported for the tasks
-    hydroelastic_object_cfg,
+    hydroelastic_object_cfg as hydroelastic_object_cfg,
     winning_hydroelastic_config,
 )
 
@@ -272,8 +269,6 @@ class GelSightRig(Rig):
         fingertip face (finger y = 0 at the rubber-tip face), the sensing
         face GEL_PROUD_OF_CASE beyond the case rim; the case is the gel's
         rigid backing (bottoming happens on the case, not the URDF tip)."""
-
-        from force_bench.assets import set_body_mass
 
         b = self.builder
         pad = "gel_left" if "left" in name else "gel_right"

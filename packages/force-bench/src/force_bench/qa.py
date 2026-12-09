@@ -5,15 +5,11 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import time
 from pathlib import Path
 
 import numpy as np
 import trimesh
-import warp as wp
-
-import newton
 
 
 def _rotation_matrices_xyzw(q):

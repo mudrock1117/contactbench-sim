@@ -1,7 +1,6 @@
 """ContactBench adapter for pinned official Diffusion Policy."""
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
 from pathlib import Path
@@ -12,7 +11,8 @@ import torch
 from force_bench.data.dataset import EpisodeWindowDataset, WindowSpec
 from force_bench.data.episode import discover_episodes
 from force_bench.data.timebase import (
-    CAUSAL_PROTOCOL, CAUSAL_PROTOCOL_LEGACY, PolicyTimeConfig, causal_indices)
+    CAUSAL_PROTOCOL as CAUSAL_PROTOCOL,
+    CAUSAL_PROTOCOL_LEGACY, PolicyTimeConfig, causal_indices)
 from force_bench.dp.official import activate_upstream
 from force_bench.dp.official_contract import (
     RELATIVE_ACTION_REPRESENTATION,

@@ -1,6 +1,4 @@
 """CPU/static contracts for the locked official OpenPI pi0.5 adapter."""
-from pathlib import Path
-import json
 import numpy as np
 import pytest
 

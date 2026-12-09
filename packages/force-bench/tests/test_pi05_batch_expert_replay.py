@@ -8,7 +8,7 @@ import pytest
 from force_bench.pi05.analyze_expert_replay import (
     _penetration_summary, analyze_batch, analyze_run)
 from force_bench.pi05.batch_expert_replay import (
-    MODES, REQUIRED, _complete, _contract, _effective, _load_manifest)
+    MODES, _complete, _contract, _effective, _load_manifest)
 from force_bench.policy.replay_protocol import (
     PI05_EXPERT_REFERENCE_ANCHOR_12HZ,
     PI05_EXPERT_RELATIVE_12HZ,

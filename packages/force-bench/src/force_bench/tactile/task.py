@@ -38,8 +38,6 @@ import os
 GS_ON = os.environ.get("TB_GELSIGHT", "0") == "1"
 
 import numpy as np  # noqa: E402
-import warp as wp  # noqa: E402
-
 import newton  # noqa: E402
 
 from force_bench.rig import Rig  # noqa: E402
