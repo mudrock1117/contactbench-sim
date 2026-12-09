@@ -50,6 +50,14 @@ def _validate_protocol_metadata(
         raise ValueError(
             "normalization protocol metadata requires dataset_identity"
         )
+    if (expected_task is not None
+            and str(expected_task).startswith("tighten_screw")):
+        manifest_identity = protocol.get("split_manifest_identity")
+        if not isinstance(manifest_identity, str) or not manifest_identity:
+            raise ValueError(
+                "Allen Key normalization protocol requires "
+                "split_manifest_identity"
+            )
 
 
 def _validate_stats(
