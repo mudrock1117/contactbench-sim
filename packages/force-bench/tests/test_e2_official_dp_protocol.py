@@ -350,7 +350,6 @@ def test_real_e2_yaml_hydra_dataset_integration(tmp_path,monkeypatch):
     assert OmegaConf.to_container(
         cfg.task.dataset,resolve=True)==config_before
 
-    from force_bench.dp.official_dataset import ContactBenchOfficialDPDataset
     legacy=ContactBenchOfficialDPDataset(
         tmp_path,success_only=True,split="train")
     assert legacy.timing.sampling_protocol==CAUSAL_PROTOCOL_LEGACY
