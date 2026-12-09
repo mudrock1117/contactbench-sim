@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from force_bench.pi05.analyze_expert_replay import analyze_batch, analyze_run
+from force_bench.pi05.analyze_expert_replay import (\n    _penetration_summary, analyze_batch, analyze_run)
 from force_bench.pi05.batch_expert_replay import (
     MODES, REQUIRED, _complete, _contract, _effective, _load_manifest)
 from force_bench.policy.replay_protocol import (
@@ -145,3 +145,49 @@ def test_analysis_preserves_missing_physics_as_null_and_writes_contract_files(tm
         assert (out/name).exists()
     json.dumps(json.loads((out/"batch_summary.json").read_text()),
                allow_nan=False)
+
+
+def test_penetration_summary_uses_strict_physics_checks_without_fake_step():
+    evaluation = {
+        "checks": {
+            "no_mesh_penetration": {
+                "pass": False,
+                "max_penetration_mm": 999.0,
+            }
+        },
+        "physics_checks": {
+            "penetration": {
+                "pass": True,
+                "tolerance_mm": 0.5,
+                "pairs": {
+                    "allen_key->screw": {
+                        "pass": True,
+                        "max_depth_mm": 0.12,
+                        "at_t": 3.5,
+                    },
+                    "screw->allen_key": {
+                        "pass": True,
+                        "max_depth_mm": 0.21,
+                        "at_t": 4.0,
+                    },
+                },
+            }
+        },
+    }
+    result = _penetration_summary(evaluation)
+    assert result == {
+        "pass_": True,
+        "max_mm": 0.21,
+        "time_s": 4.0,
+        "physics_step": None,
+    }
+
+
+def test_penetration_summary_preserves_missing_pair_metrics_as_null():
+    result = _penetration_summary({
+        "physics_checks": {"penetration": {"pass": False, "pairs": {}}}
+    })
+    assert result["pass_"] is False
+    assert result["max_mm"] is None
+    assert result["time_s"] is None
+    assert result["physics_step"] is None
