@@ -124,3 +124,74 @@ def test_normalization_protocol_rejects_nonfinite_metadata(tmp_path):
             tmp_path,
             {"policy_hz": 24, "invalid": np.float64(np.nan)},
         )
+
+
+def test_24hz_normalization_protocol_contract_rejects_missing_metadata():
+    from force_bench.pi05.config import ALLEN_KEY_ASSET_ID
+    from force_bench.pi05.inference import _validate_protocol_metadata
+
+    valid = {
+        "task": "tighten_screw_with_allen_key_from_table",
+        "asset_id": ALLEN_KEY_ASSET_ID,
+        "policy_hz": 24,
+        "physics_hz": 60,
+        "prediction_horizon": 32,
+        "observation_horizon": 1,
+        "action_representation":
+            "fixed_chunk_anchor_relative_eef_xyz_rot6d_absolute_gripper_width_m",
+        "sampling_protocol": "causal_v2_tolerant",
+        "dataset_identity": "/datasets/train",
+        "fit_split": "train",
+        "seed35_read": False,
+    }
+    _validate_protocol_metadata(
+        valid,
+        asset_id=ALLEN_KEY_ASSET_ID,
+        expected_policy_hz=24,
+        expected_task="tighten_screw_with_allen_key_from_table",
+    )
+    for missing in (
+        "sampling_protocol",
+        "action_representation",
+        "fit_split",
+        "seed35_read",
+        "dataset_identity",
+    ):
+        incomplete = dict(valid)
+        incomplete.pop(missing)
+        with pytest.raises(ValueError, match=missing):
+            _validate_protocol_metadata(
+                incomplete,
+                asset_id=ALLEN_KEY_ASSET_ID,
+                expected_policy_hz=24,
+                expected_task="tighten_screw_with_allen_key_from_table",
+            )
+
+
+def test_24hz_normalization_protocol_rejects_12hz_asset_identity():
+    from force_bench.pi05.config import (
+        ALLEN_KEY_ASSET_ID, ALLEN_KEY_ASSET_ID_12HZ
+    )
+    from force_bench.pi05.inference import _validate_protocol_metadata
+
+    protocol = {
+        "task": "tighten_screw_with_allen_key_from_table",
+        "asset_id": ALLEN_KEY_ASSET_ID_12HZ,
+        "policy_hz": 12,
+        "physics_hz": 60,
+        "prediction_horizon": 32,
+        "observation_horizon": 1,
+        "action_representation":
+            "fixed_chunk_anchor_relative_eef_xyz_rot6d_absolute_gripper_width_m",
+        "sampling_protocol": "causal_v2_tolerant",
+        "dataset_identity": "/datasets/train",
+        "fit_split": "train",
+        "seed35_read": False,
+    }
+    with pytest.raises(ValueError, match="mismatch"):
+        _validate_protocol_metadata(
+            protocol,
+            asset_id=ALLEN_KEY_ASSET_ID,
+            expected_policy_hz=24,
+            expected_task="tighten_screw_with_allen_key_from_table",
+        )
