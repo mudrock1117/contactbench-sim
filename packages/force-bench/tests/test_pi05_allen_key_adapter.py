@@ -1,4 +1,5 @@
 """Static/CPU contracts for D3 audit and Allen Key official pi0.5 adapter."""
+import json
 from pathlib import Path
 from types import SimpleNamespace
 import re
@@ -87,3 +88,39 @@ def test_allen_key_legacy_12hz_assets_are_explicitly_isolated(tmp_path):
         task="tighten_screw_with_allen_key_from_table",policy_hz=12)
     assert cfg.policy_metadata["policy_hz"]==12
     assert cfg.data.asset_id==ALLEN_KEY_ASSET_ID_12HZ
+
+
+def test_24hz_normalization_protocol_metadata_serializes_strict_json(tmp_path):
+    from force_bench.pi05.compute_norm_stats import write_protocol_metadata
+    from force_bench.pi05.config import ALLEN_KEY_ASSET_ID
+
+    output = tmp_path / ALLEN_KEY_ASSET_ID
+    protocol = {
+        "task": "tighten_screw_with_allen_key_from_table",
+        "asset_id": ALLEN_KEY_ASSET_ID,
+        "policy_hz": np.int64(24),
+        "physics_hz": np.int64(60),
+        "prediction_horizon": np.int64(32),
+        "observation_horizon": np.int64(1),
+        "dataset_identity": tmp_path / "train",
+        "fit_split": "train",
+        "seed35_read": False,
+    }
+    path = write_protocol_metadata(output, protocol)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert path == output / "contactbench_protocol.json"
+    assert payload["asset_id"] == "contactbench_allen_key_24hz"
+    assert payload["policy_hz"] == 24
+    assert payload["dataset_identity"] == str(tmp_path / "train")
+    assert payload["fit_split"] == "train"
+    assert payload["seed35_read"] is False
+
+
+def test_normalization_protocol_rejects_nonfinite_metadata(tmp_path):
+    from force_bench.pi05.compute_norm_stats import write_protocol_metadata
+
+    with pytest.raises(ValueError):
+        write_protocol_metadata(
+            tmp_path,
+            {"policy_hz": 24, "invalid": np.float64(np.nan)},
+        )
