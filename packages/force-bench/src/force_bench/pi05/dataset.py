@@ -5,8 +5,8 @@ import dataclasses
 import numpy as np
 
 from force_bench.data.dataset import EpisodeWindowDataset, WindowSpec
-from force_bench.data.episode import discover_episodes, load_episode
-from force_bench.data.timebase import PolicyTimeConfig, causal_indices
+from force_bench.data.episode import discover_episodes
+from force_bench.data.timebase import PolicyTimeConfig
 from force_bench.dp.official_contract import validate_eef_episode_arrays
 from force_bench.dp.official_dataset import _pose_matrix, resolve_episode_splits
 from force_bench.robot.eef_action import encode_relative_eef, relative_eef_history
