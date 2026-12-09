@@ -101,9 +101,15 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
                 requirement = "a nonnegative integer" if key == "num_workers" else "a positive integer"
                 raise ValueError(f"{key} must be {requirement}")
             defaults[key] = int(value)
-    warmup_steps = 1 if smoke_like else min(500, defaults["num_train_steps"])
-    if warmup_steps > defaults["num_train_steps"]:
-        raise ValueError("warmup_steps cannot exceed num_train_steps")
+    total_steps = defaults["num_train_steps"]
+    if total_steps < 2:
+        raise ValueError("num_train_steps must be at least 2")
+    warmup_steps = (
+        1 if smoke_like
+        else min(500, total_steps - 1)
+    )
+    if not 0 <= warmup_steps < total_steps:
+        raise ValueError("warmup_steps must be smaller than num_train_steps")
 
     model_config = pi0_config.Pi0Config(
         pi05=True, action_dim=MODEL_ACTION_DIM,

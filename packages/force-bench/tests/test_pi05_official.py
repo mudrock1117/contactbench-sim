@@ -298,6 +298,8 @@ def test_pi05_resume_contract_requires_exact_metadata(tmp_path):
 
 
 def test_pi05_training_protocol_source_fails_fast(tmp_path):
+    import json
+    from pathlib import Path
     from force_bench.pi05.config import make_config
     from force_bench.pi05.official_train import _load_and_validate_protocol
 
@@ -313,10 +315,10 @@ def test_pi05_training_protocol_source_fails_fast(tmp_path):
     with pytest.raises(FileNotFoundError, match="contactbench_protocol"):
         _load_and_validate_protocol(cfg)
 
-    asset_dir = Path(cfg.assets.assets_dir) / cfg.assets.asset_id
+    asset_dir = Path(cfg.data.assets_dir) / cfg.data.asset_id
     asset_dir.mkdir(parents=True)
     protocol = {
-        "asset_id": cfg.assets.asset_id,
+        "asset_id": cfg.data.asset_id,
         "task": cfg.policy_metadata["task"],
         "policy_hz": 24,
         "physics_hz": 60,
@@ -332,5 +334,5 @@ def test_pi05_training_protocol_source_fails_fast(tmp_path):
     }
     (asset_dir / "contactbench_protocol.json").write_text(
         json.dumps(protocol), encoding="utf-8")
-    with pytest.raises(ValueError, match="dataset_identity mismatch"):
+    with pytest.raises(ValueError, match=r"normalization assets do not match training data:.*dataset_identity"):
         _load_and_validate_protocol(cfg)
