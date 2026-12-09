@@ -193,7 +193,6 @@ def test_eef_adapter_clips_actions_and_converts_absolute_gripper_width():
 
 
 def test_eef_diagnostics_missing_joint_measurement_is_nonfatal(capsys):
-    import json
     from force_bench.policy.replay_allen_key import _print_step
 
     rig = _action_rig()
