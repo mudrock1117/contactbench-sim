@@ -24,7 +24,7 @@ def test_all_self_authored_python_sources_parse_with_ast():
     auditor = _load_auditor()
     files, skipped = auditor.discover_python_files(REPO_ROOT)
     assert files
-    assert all(Path(path).name in {"scripts", "configs"} for path in skipped)
+    assert all(Path(path).name in {"scripts", "assets", "examples"} for path in skipped)
     issues = [
         issue
         for path in files
@@ -37,6 +37,7 @@ def test_integrity_audit_excludes_upstreams_data_and_generated_outputs():
     auditor = _load_auditor()
     files, _ = auditor.discover_python_files(REPO_ROOT)
     relative = [path.relative_to(REPO_ROOT).parts for path in files]
+    assert any(parts[0] == "assets" for parts in relative)
     assert all("third_party" not in parts for parts in relative)
     assert all("outputs" not in parts for parts in relative)
     assert all("datasets" not in parts for parts in relative)
