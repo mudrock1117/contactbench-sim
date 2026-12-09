@@ -12,13 +12,28 @@ from .dataset import ContactBenchInputs, ContactBenchPi05Dataset
 from .official import activate_openpi
 
 
+def _protocol_json_default(value):
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, np.generic):
+        return value.item()
+    raise TypeError(
+        f"unsupported protocol metadata type: {type(value).__name__}"
+    )
+
+
 def write_protocol_metadata(output, protocol):
     """Write strict JSON metadata next to the OpenPI normalization assets."""
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     path = output / "contactbench_protocol.json"
     path.write_text(
-        json.dumps(protocol, indent=2, allow_nan=False) + "\n",
+        json.dumps(
+            protocol,
+            indent=2,
+            allow_nan=False,
+            default=_protocol_json_default,
+        ) + "\n",
         encoding="utf-8",
     )
     return path
