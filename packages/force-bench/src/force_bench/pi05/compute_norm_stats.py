@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 import numpy as np
 
@@ -9,6 +10,18 @@ from .config import (ASSET_ID, ALLEN_KEY_ASSET_ID, ALLEN_KEY_ASSET_ID_12HZ,
                      DEFAULT_DATA, DEFAULT_MODEL_ROOT)
 from .dataset import ContactBenchInputs, ContactBenchPi05Dataset
 from .official import activate_openpi
+
+
+def write_protocol_metadata(output, protocol):
+    """Write strict JSON metadata next to the OpenPI normalization assets."""
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=True)
+    path = output / "contactbench_protocol.json"
+    path.write_text(
+        json.dumps(protocol, indent=2, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    return path
 
 
 def main(argv=None):
@@ -56,8 +69,7 @@ def main(argv=None):
         "fit_split": "train",
         "seed35_read": False,
     }
-    (output / "contactbench_protocol.json").write_text(
-        json.dumps(protocol, indent=2, allow_nan=False) + "\n")
+    write_protocol_metadata(output, protocol)
     print({
         "output": str(output / "norm_stats.json"),
         "windows": len(dataset), "state_dim": 10,
