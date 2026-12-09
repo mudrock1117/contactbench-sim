@@ -16,6 +16,8 @@ def _validate_protocol_metadata(
     asset_id,
     expected_policy_hz,
     expected_task=None,
+    expected_dataset_identity=None,
+    expected_split_manifest_identity=None,
 ):
     expected = {
         "asset_id": asset_id,
@@ -50,6 +52,12 @@ def _validate_protocol_metadata(
         raise ValueError(
             "normalization protocol metadata requires dataset_identity"
         )
+    if (expected_dataset_identity is not None
+            and identity != str(expected_dataset_identity)):
+        raise ValueError(
+            "normalization protocol dataset_identity mismatch: "
+            f"expected={expected_dataset_identity!r}, actual={identity!r}"
+        )
     if (expected_task is not None
             and str(expected_task).startswith("tighten_screw")):
         manifest_identity = protocol.get("split_manifest_identity")
@@ -58,6 +66,13 @@ def _validate_protocol_metadata(
                 "Allen Key normalization protocol requires "
                 "split_manifest_identity"
             )
+        if (expected_split_manifest_identity is not None
+                and manifest_identity != str(expected_split_manifest_identity)):
+            raise ValueError(
+                "normalization protocol split_manifest_identity mismatch: "
+                f"expected={expected_split_manifest_identity!r}, "
+                f"actual={manifest_identity!r}"
+            )
 
 
 def _validate_stats(
@@ -65,6 +80,8 @@ def _validate_stats(
     asset_id=ASSET_ID,
     expected_policy_hz=None,
     expected_task=None,
+    expected_dataset_identity=None,
+    expected_split_manifest_identity=None,
 ):
     activate_openpi()
     from openpi.shared import normalize
@@ -81,6 +98,8 @@ def _validate_stats(
                 asset_id=asset_id,
                 expected_policy_hz=expected_policy_hz,
                 expected_task=expected_task,
+                expected_dataset_identity=expected_dataset_identity,
+                expected_split_manifest_identity=expected_split_manifest_identity,
             )
     expected = {"state": 10, "actions": 10}
     for key, width in expected.items():
@@ -108,7 +127,12 @@ def load_policy(config_profile, checkpoint, *, device=None,
     resolved_hz = int(config.policy_metadata["policy_hz"])
     asset_id = ((ALLEN_KEY_ASSET_ID if resolved_hz == 24 else ALLEN_KEY_ASSET_ID_12HZ)
                 if task.startswith("tighten_screw") else ASSET_ID)
-    stats = _validate_stats(checkpoint, asset_id, resolved_hz, task)
+    dataset_identity = str(Path(data_path).resolve())
+    manifest_identity = (
+        None if split_manifest is None else str(Path(split_manifest).resolve()))
+    stats = _validate_stats(
+        checkpoint, asset_id, resolved_hz, task,
+        dataset_identity, manifest_identity)
     policy = policy_config.create_trained_policy(
         config, checkpoint,
         default_prompt=config.data.prompt,

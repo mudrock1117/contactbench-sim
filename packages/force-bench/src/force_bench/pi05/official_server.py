@@ -7,14 +7,14 @@ import socket
 import numpy as np
 
 from force_bench.dp.transport import receive_arrays, send_arrays
-from .config import DEFAULT_DATA, DEFAULT_MODEL_ROOT
+from .config import DEFAULT_DATA, DEFAULT_MODEL_ROOT, PROFILE_CHOICES
 from .dataset import TASK_SPECS
 from .inference import load_policy
 
 
 def main(argv=None):
     p = argparse.ArgumentParser()
-    p.add_argument("--profile", choices=("smoke", "smoke_no_ema", "smoke_lora", "paper"), default="smoke")
+    p.add_argument("--profile", choices=PROFILE_CHOICES, default="smoke")
     p.add_argument("--checkpoint", required=True)
     p.add_argument("--data", default=str(DEFAULT_DATA))
     p.add_argument("--model-root", default=str(DEFAULT_MODEL_ROOT))

@@ -5,14 +5,14 @@ import argparse
 import json
 import numpy as np
 
-from .config import DEFAULT_DATA, DEFAULT_MODEL_ROOT
+from .config import DEFAULT_DATA, DEFAULT_MODEL_ROOT, PROFILE_CHOICES
 from .dataset import ContactBenchPi05Dataset
 from .inference import load_policy
 
 
 def main(argv=None):
     p = argparse.ArgumentParser()
-    p.add_argument("--profile", choices=("smoke", "smoke_no_ema", "smoke_lora", "paper"), default="smoke")
+    p.add_argument("--profile", choices=PROFILE_CHOICES, default="smoke")
     p.add_argument("--checkpoint", required=True)
     p.add_argument("--data", default=str(DEFAULT_DATA))
     p.add_argument("--model-root", default=str(DEFAULT_MODEL_ROOT))

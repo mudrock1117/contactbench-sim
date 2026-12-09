@@ -14,6 +14,9 @@ DEFAULT_DATA = Path("outputs/datasets/card_multimodal_a4")
 ASSET_ID = "contactbench_card"
 ALLEN_KEY_ASSET_ID = "contactbench_allen_key_24hz"
 ALLEN_KEY_ASSET_ID_12HZ = "contactbench_allen_key"
+PROFILE_CHOICES = ("smoke", "smoke_no_ema", "smoke_lora", "paper", "paper_lora")
+SMOKE_PROFILES = frozenset(("smoke", "smoke_no_ema", "smoke_lora"))
+LORA_PROFILES = frozenset(("smoke_lora", "paper_lora"))
 
 
 activate_openpi()
@@ -59,10 +62,10 @@ class ContactBenchDataFactory:
 def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
                 model_root=DEFAULT_MODEL_ROOT, resume=False, overwrite=False,
                 task="retrieve_card_from_deck", split_manifest=None,
-                policy_hz=None):
-    if profile not in ("smoke", "smoke_no_ema", "smoke_lora", "paper"):
-        raise ValueError(
-            "profile must be smoke, smoke_no_ema, smoke_lora, or paper")
+                policy_hz=None, batch_size=None, num_train_steps=None,
+                num_workers=None, save_interval=None, log_interval=None):
+    if profile not in PROFILE_CHOICES:
+        raise ValueError(f"profile must be one of {PROFILE_CHOICES}")
     if task not in TASK_SPECS:
         raise ValueError(f"unsupported pi0.5 task {task!r}")
     task_spec = TASK_SPECS[task]
@@ -72,9 +75,36 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
     if task == "retrieve_card_from_deck" and policy_hz != 24:
         raise ValueError("Card pi0.5 remains fixed at 24 Hz")
     root = Path(model_root)
-    smoke_like = profile != "paper"
-    lora = profile == "smoke_lora"
-    no_ema = profile in ("smoke_no_ema", "smoke_lora")
+    smoke_like = profile in SMOKE_PROFILES
+    lora = profile in LORA_PROFILES
+    no_ema = profile in ("smoke_no_ema", "smoke_lora", "paper_lora")
+
+    defaults = {
+        "batch_size": 1 if smoke_like else (4 if profile == "paper_lora" else 64),
+        "num_train_steps": 10 if smoke_like else (40_000 if profile == "paper_lora" else 20_000),
+        "num_workers": 0 if smoke_like else 4,
+        "save_interval": 10 if smoke_like else 1_000,
+        "log_interval": 1 if smoke_like else 100,
+    }
+    overrides = {
+        "batch_size": batch_size,
+        "num_train_steps": num_train_steps,
+        "num_workers": num_workers,
+        "save_interval": save_interval,
+        "log_interval": log_interval,
+    }
+    for key, value in overrides.items():
+        if value is not None:
+            invalid = (isinstance(value, bool) or int(value) != value
+                       or int(value) < (0 if key == "num_workers" else 1))
+            if invalid:
+                requirement = "a nonnegative integer" if key == "num_workers" else "a positive integer"
+                raise ValueError(f"{key} must be {requirement}")
+            defaults[key] = int(value)
+    warmup_steps = 1 if smoke_like else min(500, defaults["num_train_steps"])
+    if warmup_steps > defaults["num_train_steps"]:
+        raise ValueError("warmup_steps cannot exceed num_train_steps")
+
     model_config = pi0_config.Pi0Config(
         pi05=True, action_dim=MODEL_ACTION_DIM,
         action_horizon=ACTION_HORIZON,
@@ -97,19 +127,19 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
         assets_base_dir=str(root / "assets"),
         checkpoint_base_dir=str(root / "checkpoints"),
         seed=0,
-        batch_size=1 if smoke_like else 64,
-        num_workers=0 if smoke_like else 4,
-        num_train_steps=10 if smoke_like else 20_000,
-        log_interval=1 if smoke_like else 100,
-        save_interval=10 if smoke_like else 1_000,
+        batch_size=defaults["batch_size"],
+        num_workers=defaults["num_workers"],
+        num_train_steps=defaults["num_train_steps"],
+        log_interval=defaults["log_interval"],
+        save_interval=defaults["save_interval"],
         keep_period=None if smoke_like else 5_000,
         overwrite=bool(overwrite),
         resume=bool(resume),
-        wandb_enabled=not smoke_like,
+        wandb_enabled=False if profile == "paper_lora" else not smoke_like,
         lr_schedule=optimizer.CosineDecaySchedule(
-            warmup_steps=1 if smoke_like else 500,
+            warmup_steps=warmup_steps,
             peak_lr=5e-5,
-            decay_steps=10 if smoke_like else 20_000,
+            decay_steps=defaults["num_train_steps"],
             decay_lr=5e-6),
         optimizer=optimizer.AdamW(clip_gradient_norm=1.0),
         freeze_filter=model_config.get_freeze_filter(),
