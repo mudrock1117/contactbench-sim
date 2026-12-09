@@ -30,6 +30,33 @@ def _nested(root,*path):
         if not isinstance(value,dict) or key not in value:return None
         value=value[key]
     return value
+def _penetration_summary(evaluation):
+    """Extract current strict geometry QA without inventing frame indices."""
+    penetration=_nested(evaluation,"physics_checks","penetration")
+    if not isinstance(penetration,dict):
+        return dict(pass_=None,max_mm=None,time_s=None,physics_step=None)
+    pairs=penetration.get("pairs")
+    candidates=[]
+    if isinstance(pairs,dict):
+        for value in pairs.values():
+            if not isinstance(value,dict):
+                continue
+            depth=value.get("max_depth_mm")
+            if isinstance(depth,(int,float)) and np.isfinite(depth):
+                candidates.append((float(depth),value.get("at_t")))
+    if candidates:
+        max_mm,time_s=max(candidates,key=lambda item:item[0])
+        time_s=(float(time_s)
+                if isinstance(time_s,(int,float)) and np.isfinite(time_s)
+                else None)
+    else:
+        max_mm=time_s=None
+    pass_value=penetration.get("pass")
+    return dict(
+        pass_=pass_value if isinstance(pass_value,bool) else None,
+        max_mm=max_mm,time_s=time_s,physics_step=None)
+
+
 def _actions(path):
     file=path/"actions.jsonl"
     if not file.exists():return []
@@ -41,7 +68,6 @@ def _physics(path):
         return {key:np.asarray(z[key]) for key in z.files}
 def analyze_run(entry):
     path=Path(entry["result_path"]);summary=_load_json(path/"summary.json") or {}
-    evidence=_load_json(path/"allen_key_policy_evidence.json") or {}
     rows=_actions(path);physics=_physics(path)
     anchor_pos=[];anchor_rot=[];target_drift=[];tracking=[];gripper=[]
     boundaries=[];last_chunk=None
@@ -78,6 +104,7 @@ def analyze_run(entry):
                              "inserted_frames":int((mask&m).sum())}
     evaluation=summary.get("evaluation") or {}
     checks=evaluation.get("checks") or {}
+    penetration=_penetration_summary(evaluation)
     screw=checks.get("screw_tightened") or {}
     returned=checks.get("key_returned_to_table") or {}
     torque=physics.get("drive_torque_Nm")
@@ -120,10 +147,10 @@ def analyze_run(entry):
                       is not None else "unavailable"),
       "failed_checks":evaluation.get("failed_checks"),
       "unsupported_checks":evaluation.get("unsupported_checks"),
-      "penetration_pass":_nested(checks,"no_mesh_penetration","pass"),
-      "penetration_max_mm":_nested(checks,"no_mesh_penetration","max_penetration_mm"),
-      "penetration_time_s":_nested(checks,"no_mesh_penetration","time_s"),
-      "penetration_physics_step":_nested(checks,"no_mesh_penetration","physics_step"),
+      "penetration_pass":penetration["pass_"],
+      "penetration_max_mm":penetration["max_mm"],
+      "penetration_time_s":penetration["time_s"],
+      "penetration_physics_step":penetration["physics_step"],
       "segment_statistics":segments,"chunk_boundaries":boundaries,
       "missing_fields":[name for name,value in (
         ("screw_angle_rad",angle),("drive_torque_Nm",torque),
