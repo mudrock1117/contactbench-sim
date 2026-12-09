@@ -39,6 +39,8 @@ def main(argv=None):
       "legacy_contract":checkpoint_state["legacy_contract"],
       "action_representation":action_representation_from_contract(
           ws.cfg.get("contactbench_contract",{})),
+      "observation_representation":observation_representation_from_contract(
+          ws.cfg.get("contactbench_contract",{})),
       "training_episode_id":ws.cfg.get(
           "contactbench_contract",{}).get("train_episode_id"),
       "evaluation_dataset_identity":dataset.dataset_identity}))
