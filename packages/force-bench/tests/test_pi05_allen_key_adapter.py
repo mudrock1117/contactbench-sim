@@ -141,6 +141,7 @@ def test_24hz_normalization_protocol_contract_rejects_missing_metadata():
             "fixed_chunk_anchor_relative_eef_xyz_rot6d_absolute_gripper_width_m",
         "sampling_protocol": "causal_v2_tolerant",
         "dataset_identity": "/datasets/train",
+        "split_manifest_identity": "/datasets/split.json",
         "fit_split": "train",
         "seed35_read": False,
     }
@@ -156,6 +157,7 @@ def test_24hz_normalization_protocol_contract_rejects_missing_metadata():
         "fit_split",
         "seed35_read",
         "dataset_identity",
+        "split_manifest_identity",
     ):
         incomplete = dict(valid)
         incomplete.pop(missing)
@@ -185,6 +187,7 @@ def test_24hz_normalization_protocol_rejects_12hz_asset_identity():
             "fixed_chunk_anchor_relative_eef_xyz_rot6d_absolute_gripper_width_m",
         "sampling_protocol": "causal_v2_tolerant",
         "dataset_identity": "/datasets/train",
+        "split_manifest_identity": "/datasets/split.json",
         "fit_split": "train",
         "seed35_read": False,
     }
