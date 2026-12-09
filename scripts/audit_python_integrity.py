@@ -19,14 +19,14 @@ import tokenize
 from pathlib import Path
 
 
-DEFAULT_SCAN_ROOTS = ("packages", "scripts", "configs")
+DEFAULT_SCAN_ROOTS = ("packages", "scripts", "assets", "examples")
 EXCLUDED_PARTS = frozenset({
     ".git", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".venv",
     "__pycache__", "build", "checkpoints", "datasets",
     "dist", "outputs", "third_party", "venv",
 })
 CONFLICT_MARKERS = ("<<<<<<<", "=======", ">>>>>>>")
-RUFF_BASE_CODES = ("E9", "F63", "F7", "F82")
+RUFF_BASE_CODES = ("E9", "F63", "F7", "F811", "F821", "F841", "F541")
 
 
 def _inside_excluded(path: Path, root: Path) -> bool:
@@ -114,8 +114,14 @@ def parse_python_file(path: Path):
 def _classify_checker_code(code):
     if code == "F401":
         return "unused_import"
+    if code == "F811":
+        return "redefined_symbol"
     if code == "F821":
         return "undefined_name"
+    if code == "F841":
+        return "unused_variable"
+    if code == "F541":
+        return "empty_f_string"
     if code.startswith("E9"):
         return "syntax"
     if code.startswith(("F63", "F7")):
