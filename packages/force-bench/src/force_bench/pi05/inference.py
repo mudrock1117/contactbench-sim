@@ -10,7 +10,54 @@ from .config import (ASSET_ID, ALLEN_KEY_ASSET_ID, ALLEN_KEY_ASSET_ID_12HZ,
 from .official import activate_openpi
 
 
-def _validate_stats(checkpoint, asset_id=ASSET_ID, expected_policy_hz=None):
+def _validate_protocol_metadata(
+    protocol,
+    *,
+    asset_id,
+    expected_policy_hz,
+    expected_task=None,
+):
+    expected = {
+        "asset_id": asset_id,
+        "policy_hz": int(expected_policy_hz),
+        "physics_hz": 60,
+        "prediction_horizon": 32,
+        "observation_horizon": 1,
+        "action_representation":
+            "fixed_chunk_anchor_relative_eef_xyz_rot6d_absolute_gripper_width_m",
+        "sampling_protocol": "causal_v2_tolerant",
+        "fit_split": "train",
+        "seed35_read": False,
+    }
+    if expected_task is not None:
+        expected["task"] = str(expected_task)
+    missing = sorted(set(expected) - set(protocol))
+    if missing:
+        raise ValueError(
+            f"normalization protocol metadata is missing fields: {missing}"
+        )
+    mismatched = {
+        key: {"expected": value, "actual": protocol[key]}
+        for key, value in expected.items()
+        if protocol[key] != value
+    }
+    if mismatched:
+        raise ValueError(
+            f"normalization protocol metadata mismatch: {mismatched}"
+        )
+    identity = protocol.get("dataset_identity")
+    if not isinstance(identity, str) or not identity:
+        raise ValueError(
+            "normalization protocol metadata requires dataset_identity"
+        )
+
+
+def _validate_stats(
+    checkpoint,
+    asset_id=ASSET_ID,
+    expected_policy_hz=None,
+    expected_task=None,
+):
     activate_openpi()
     from openpi.shared import normalize
     asset_path = Path(checkpoint) / "assets" / asset_id
@@ -20,11 +67,13 @@ def _validate_stats(checkpoint, asset_id=ASSET_ID, expected_policy_hz=None):
         raise ValueError("24 Hz checkpoint normalization lacks protocol metadata")
     if protocol_path.exists():
         protocol = json.loads(protocol_path.read_text())
-        if (expected_policy_hz is not None and
-                int(protocol.get("policy_hz",-1)) != int(expected_policy_hz)):
-            raise ValueError(
-                f"normalization policy_hz mismatch: expected {expected_policy_hz}, "
-                f"found {protocol.get('policy_hz')}")
+        if expected_policy_hz is not None:
+            _validate_protocol_metadata(
+                protocol,
+                asset_id=asset_id,
+                expected_policy_hz=expected_policy_hz,
+                expected_task=expected_task,
+            )
     expected = {"state": 10, "actions": 10}
     for key, width in expected.items():
         if key not in stats:
@@ -51,7 +100,7 @@ def load_policy(config_profile, checkpoint, *, device=None,
     resolved_hz = int(config.policy_metadata["policy_hz"])
     asset_id = ((ALLEN_KEY_ASSET_ID if resolved_hz == 24 else ALLEN_KEY_ASSET_ID_12HZ)
                 if task.startswith("tighten_screw") else ASSET_ID)
-    stats = _validate_stats(checkpoint, asset_id, resolved_hz)
+    stats = _validate_stats(checkpoint, asset_id, resolved_hz, task)
     policy = policy_config.create_trained_policy(
         config, checkpoint,
         default_prompt=config.data.prompt,
