@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import socket
+import time
 import numpy as np
 
 from force_bench.data.timebase import PolicyTimeConfig
@@ -11,27 +12,55 @@ from force_bench.dp.transport import receive_arrays, send_arrays
 from force_bench.policy.env import ClosedLoopPolicyEnv, PolicyEnvConfig
 from force_bench.policy.evaluation import CardRetrievalPolicyEvaluator, AllenKeyPolicyEvaluator
 from force_bench.robot.eef_action import pose_xyzw_to_matrix, relative_eef_history
+from .closed_loop_diagnostics import (
+    Pi05ClosedLoopDiagnostics, decoded_targets)
 
 
-def _request(conn, observation, policy_hz):
-    rgb = np.asarray(observation["rgb"], np.uint8)
-    if rgb.shape != (3, 240, 320) or not bool(observation["rgb_valid"]):
+def _policy_stream(observation):
+    cameras = observation.get("cameras")
+    if isinstance(cameras, dict):
+        if "wrist" not in cameras:
+            raise RuntimeError("pi0.5 diagnostics require the wrist camera")
+        return cameras["wrist"]
+    return observation
+
+
+def _model_input(observation):
+    stream = _policy_stream(observation)
+    rgb = np.asarray(stream["rgb"], np.uint8)
+    if rgb.shape != (3, 240, 320) or not bool(stream["rgb_valid"]):
         raise RuntimeError("pi0.5 requires one valid causal wrist RGB frame")
-    if float(observation["rgb_timestamp"]) > float(observation["timestamp"]) + 1e-12:
+    if float(stream["rgb_timestamp"]) > float(observation["timestamp"]) + 1e-12:
         raise RuntimeError("future wrist RGB is not allowed")
     pose = pose_xyzw_to_matrix(observation["tcp_pose_world_xyzw"])
     width = float(observation["robot_joint_position"][7:9].sum())
     state = relative_eef_history(
         pose[None], np.asarray([width]), pose)[0].astype(np.float32)
+    return rgb, state, stream
+
+
+def _request(conn, observation, policy_hz):
+    rgb, state, stream = _model_input(observation)
+    started = time.perf_counter()
     send_arrays(conn, {"rgb_wrist": rgb, "state": state,
                        "policy_hz": np.asarray(policy_hz, np.int32)})
     response = receive_arrays(conn)
+    elapsed = time.perf_counter() - started
     if "error" in response:
         raise RuntimeError(bytes(np.asarray(response["error"], np.uint8)).decode())
     actions = np.asarray(response["actions"], np.float32)
     if actions.shape != (32, 10) or not np.isfinite(actions).all():
         raise RuntimeError(f"invalid pi0.5 actions {actions.shape}")
-    return actions
+    return actions, state, rgb, stream, elapsed
+
+
+def _diagnostic_writer(args, policy_hz):
+    if not args.diagnostics:
+        return None
+    return Pi05ClosedLoopDiagnostics(
+        args.output, execution_horizon=args.execution_horizon,
+        save_wrist_rgb=args.save_wrist_rgb, save_video=args.save_video,
+        policy_hz=policy_hz)
 
 
 def main(argv=None):
@@ -44,7 +73,15 @@ def main(argv=None):
     p.add_argument("--max-fast-steps", type=int)
     p.add_argument("--time-limit-s", type=float, choices=(60.0, 80.0), default=60.0)
     p.add_argument("--strict-qa", action="store_true")
+    p.add_argument("--output")
+    p.add_argument("--diagnostics", action="store_true")
+    p.add_argument("--save-wrist-rgb", action="store_true")
+    p.add_argument("--save-video", action="store_true")
     a = p.parse_args(argv)
+    if (a.output is not None or a.save_wrist_rgb or a.save_video) and not a.diagnostics:
+        p.error("--output/--save-wrist-rgb/--save-video require --diagnostics")
+    if a.diagnostics and a.output is None:
+        p.error("--diagnostics requires --output")
     if not 1 <= a.execution_horizon <= 32:
         raise ValueError("execution_horizon must be in [1,32]")
     policy_hz = 24 if a.policy_hz is None else int(a.policy_hz)
@@ -59,45 +96,102 @@ def main(argv=None):
     env = ClosedLoopPolicyEnv(
         a.scene, evaluator=evaluator,
         config=PolicyEnvConfig(
-            control_hz=policy_hz, visual_mode="wrist", rgb_fps=24,
+            control_hz=policy_hz,
+            visual_mode=("both" if a.save_video else "wrist"), rgb_fps=24,
             rgb_width=320, rgb_height=240, observation_horizon=1,
             action_type="eef_relative_10d", include_tactile=False,
             time_config=timing, max_steps=max_steps,
             enable_task_physics=a.scene.startswith("tighten_screw"),
             enable_strict_qa=(a.strict_qa and a.scene.startswith("tighten_screw"))))
     executed = replans = 0
+    writer = _diagnostic_writer(a, policy_hz)
     conn = socket.create_connection((a.host, a.port))
+    final_summary = {
+        "event": "incomplete", "fast_steps": 0, "replans": 0,
+        "policy_hz": policy_hz, "physics_hz": 60,
+        "time_limit_s": a.time_limit_s, "task": a.scene,
+        "strict_qa_requested": bool(a.strict_qa),
+    }
+    failure = None
     try:
         observation = env.reset()
         while not env.done and executed < max_steps:
-            actions = _request(conn, observation, policy_hz)
+            anchor = env.tcp_adapter.actual_tcp_transform().copy()
+            width = float(observation["robot_joint_position"][7:9].sum())
+            actions, state, rgb, stream, request_elapsed = _request(
+                conn, observation, policy_hz)
+            targets = target_widths = None
+            if writer is not None:
+                targets, target_widths = decoded_targets(anchor, actions)
+                writer.replan(
+                    index=replans, timestamp=observation["timestamp"],
+                    rgb_timestamp=stream["rgb_timestamp"],
+                    rgb_age_s=stream["rgb_age_s"], state=state,
+                    anchor=anchor, gripper_width=width, actions=actions,
+                    request_elapsed_s=request_elapsed)
+                writer.model_rgb(rgb.transpose(1, 2, 0))
             env.replan(actions)
+            replan_index = replans
             replans += 1
-            for _ in range(min(a.execution_horizon, max_steps - executed)):
+            for chunk_index in range(
+                    min(a.execution_horizon, max_steps - executed)):
+                tcp_before = env.tcp_adapter.actual_tcp_transform().copy()
+                width_before = float(
+                    observation["robot_joint_position"][7:9].sum())
                 observation, _, terminated, truncated, info = env.step_next()
+                tcp_after = env.tcp_adapter.actual_tcp_transform().copy()
+                width_after = float(
+                    observation["robot_joint_position"][7:9].sum())
+                if writer is not None:
+                    writer.action(
+                        action_index=executed, replan_index=replan_index,
+                        chunk_action_index=chunk_index,
+                        raw_action=actions[chunk_index],
+                        target_tcp=targets[chunk_index],
+                        tcp_before=tcp_before, tcp_after=tcp_after,
+                        target_gripper_width=target_widths[chunk_index],
+                        actual_gripper_before=width_before,
+                        actual_gripper_after=width_after,
+                        info=info, observation=observation)
+                    writer.fixed_rgb(observation)
                 executed += 1
                 print(json.dumps({
                     "event": "fast_step", "step": executed,
                     "replan": replans,
                     "simulation_time_s": float(observation["timestamp"]),
-                    "rgb_timestamp": float(observation["rgb_timestamp"]),
-                    "rgb_age_s": float(observation["rgb_age_s"]),
+                    "rgb_timestamp": float(
+                        _policy_stream(observation)["rgb_timestamp"]),
+                    "rgb_age_s": float(
+                        _policy_stream(observation)["rgb_age_s"]),
                     "action_success": bool(info["action_success"]),
                     "terminated": bool(terminated),
                     "truncated": bool(truncated),
                 }), flush=True)
                 if terminated or truncated:
                     break
-        print(json.dumps({
+        final_summary = {
             "event": "finished", "fast_steps": executed,
             "replans": replans, "policy_hz": policy_hz,
             "physics_hz": 60, "time_limit_s": a.time_limit_s,
             "task": a.scene, "strict_qa_requested": bool(a.strict_qa),
             "evaluation": env.evaluate(),
-        }), flush=True)
+        }
+        print(json.dumps(final_summary), flush=True)
+    except Exception as error:
+        failure = f"{type(error).__name__}: {error}"
+        final_summary.update(
+            event="failed", fast_steps=executed, replans=replans,
+            error=failure)
+        raise
     finally:
-        conn.close()
-        env.close()
+        try:
+            if writer is not None:
+                writer.finalize(
+                    runtime=getattr(env, "task_physics", None),
+                    summary=final_summary, error=failure)
+        finally:
+            conn.close()
+            env.close()
     return 0
 
 
