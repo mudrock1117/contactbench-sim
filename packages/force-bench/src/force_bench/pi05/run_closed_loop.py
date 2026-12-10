@@ -71,7 +71,7 @@ def main(argv=None):
     p.add_argument("--execution-horizon", type=int, default=8)
     p.add_argument("--policy-hz", type=int, choices=(12,24))
     p.add_argument("--max-fast-steps", type=int)
-    p.add_argument("--time-limit-s", type=float, choices=(60.0, 80.0), default=60.0)
+    p.add_argument("--time-limit-s", type=float, default=60.0)
     p.add_argument("--strict-qa", action="store_true")
     p.add_argument("--output")
     p.add_argument("--diagnostics", action="store_true")
@@ -84,6 +84,8 @@ def main(argv=None):
         p.error("--diagnostics requires --output")
     if not 1 <= a.execution_horizon <= 32:
         raise ValueError("execution_horizon must be in [1,32]")
+    if not np.isfinite(a.time_limit_s) or a.time_limit_s <= 0:
+        raise ValueError("time_limit_s must be a positive finite value")
     policy_hz = 24 if a.policy_hz is None else int(a.policy_hz)
     if a.scene == "retrieve_card_from_deck" and policy_hz != 24:
         raise ValueError("Card pi0.5 remains fixed at 24 Hz")
