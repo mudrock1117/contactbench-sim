@@ -105,7 +105,13 @@ def test_physical_action_errors_use_mm_and_so3_geodesic():
     errors = action_errors(predicted, expert)
     np.testing.assert_allclose(errors["xyz_mm"], 1.0)
     np.testing.assert_allclose(errors["rotation_deg"], 90.0)
-    np.testing.assert_allclose(errors["gripper_mm"], 2.0)
+    # Float32 action widths can introduce sub-micrometre rounding in mm.
+    np.testing.assert_allclose(
+        errors["gripper_mm"],
+        2.0,
+        rtol=0.0,
+        atol=1e-5,
+    )
 
 
 def test_complete_validation_iteration_and_overlapping_slot_accounting():
