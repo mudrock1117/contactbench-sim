@@ -347,7 +347,7 @@ def build_early_progress_report(rollout, expert_reference):
     transition_onset_time = None
     if (transition is not None
             and transition.get("first_onset_replan") is not None
-            and (rollout / "replans.npz").is_file():
+            and (rollout / "replans.npz").is_file()):
         replans = _load_npz(rollout / "replans.npz")
         candidates = np.flatnonzero(
             np.asarray(replans["replan_index"], dtype=np.int64)
