@@ -63,6 +63,25 @@ def _diagnostic_writer(args, policy_hz):
         policy_hz=policy_hz)
 
 
+def _step_outcome(info, terminated, truncated):
+    """Report why execution stopped without changing environment semantics."""
+    if not bool(info.get("action_success", False)):
+        return {
+            "last_action_error": str(info.get("reason") or "unavailable"),
+            "termination_source": "action_failure",
+            "terminated": False,
+            "truncated": False,
+        }
+    return {
+        "last_action_error": None,
+        "termination_source": (
+            "task_termination" if terminated
+            else "policy_horizon" if truncated else None),
+        "terminated": bool(terminated),
+        "truncated": bool(truncated),
+    }
+
+
 def main(argv=None):
     p = argparse.ArgumentParser()
     p.add_argument("--scene", choices=("retrieve_card_from_deck", "tighten_screw_with_allen_key_from_table"), default="retrieve_card_from_deck")
@@ -115,6 +134,10 @@ def main(argv=None):
         "strict_qa_requested": bool(a.strict_qa),
     }
     failure = None
+    last_outcome = {
+        "last_action_error": None, "termination_source": None,
+        "terminated": False, "truncated": False,
+    }
     try:
         observation = env.reset()
         while not env.done and executed < max_steps:
@@ -141,6 +164,7 @@ def main(argv=None):
                 width_before = float(
                     observation["robot_joint_position"][7:9].sum())
                 observation, _, terminated, truncated, info = env.step_next()
+                last_outcome = _step_outcome(info, terminated, truncated)
                 tcp_after = env.tcp_adapter.actual_tcp_transform().copy()
                 width_after = float(
                     observation["robot_joint_position"][7:9].sum())
@@ -169,13 +193,15 @@ def main(argv=None):
                     "terminated": bool(terminated),
                     "truncated": bool(truncated),
                 }), flush=True)
-                if terminated or truncated:
+                if (not bool(info.get("action_success", False))
+                        or terminated or truncated):
                     break
         final_summary = {
             "event": "finished", "fast_steps": executed,
             "replans": replans, "policy_hz": policy_hz,
             "physics_hz": 60, "time_limit_s": a.time_limit_s,
             "task": a.scene, "strict_qa_requested": bool(a.strict_qa),
+            **last_outcome,
             "evaluation": env.evaluate(),
         }
         print(json.dumps(final_summary), flush=True)

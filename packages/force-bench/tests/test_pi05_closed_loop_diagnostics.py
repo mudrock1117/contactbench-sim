@@ -13,6 +13,7 @@ from force_bench.pi05.closed_loop_diagnostics import (
 from force_bench.pi05.run_closed_loop import (
     _diagnostic_writer,
     _model_input,
+    _step_outcome,
 )
 from force_bench.robot.eef_action import encode_relative_eef
 
@@ -55,7 +56,7 @@ def _snapshot(timestamp, force=0.0, inserted=True):
         drive_torque_Nm=0.01, key_end_world=np.zeros(3))
 
 
-def _writer(tmp_path):
+def _writer(tmp_path, *, action_success=True):
     writer = Pi05ClosedLoopDiagnostics(tmp_path, execution_horizon=8)
     actions = np.stack([_action(i * 0.001) for i in range(32)])
     writer.replan(
@@ -64,11 +65,23 @@ def _writer(tmp_path):
         actions=actions, request_elapsed_s=0.01)
     info = {
         "command_timestamp": 0.0, "effective_until": 2.0 / 60.0,
-        "action_success": True, "action_clipped": False,
+        "action_success": action_success, "action_clipped": False,
+        "reason": None if action_success else (
+            "IK failed: position_error=0.003243 m, "
+            "rotation_error=0.01 rad"),
         "truncated": False,
         "action_diagnostics": {
-            "ik_position_error_m": 1e-6,
-            "ik_rotation_error_rad": 2e-6,
+            "ik_position_error_m": 0.003243 if not action_success else 1e-6,
+            "ik_rotation_error_rad": 0.01 if not action_success else 2e-6,
+            "requested_translation_m": np.asarray([0.004, 0.0, 0.0]),
+            "applied_translation_m": np.asarray([0.004, 0.0, 0.0]),
+            "requested_rotation_vector_rad": np.asarray([0.0, 0.01, 0.0]),
+            "applied_rotation_vector_rad": np.asarray([0.0, 0.01, 0.0]),
+            "tcp_tracking_translation_request_m":
+                np.asarray([0.003243, 0.0, 0.0]),
+            "tcp_tracking_rotation_request_rad":
+                np.asarray([0.0, 0.01, 0.0]),
+            "fixed_chunk_anchor_timestamp": 0.0,
         },
         "evaluation": {},
     }
@@ -141,6 +154,49 @@ def test_finalize_writes_complete_files_and_missing_fields(tmp_path):
         assert data["executed_action_valid"].sum() == 1
 
 
+def test_action_failure_reason_and_ik_evidence_are_pickle_free(tmp_path):
+    writer = _writer(tmp_path, action_success=False)
+    outcome = _step_outcome(
+        {
+            "action_success": False,
+            "reason": "IK failed: position_error=0.003243 m",
+        },
+        terminated=True,
+        truncated=False,
+    )
+    assert outcome == {
+        "last_action_error": "IK failed: position_error=0.003243 m",
+        "termination_source": "action_failure",
+        "terminated": False,
+        "truncated": False,
+    }
+    writer.finalize(runtime=None, summary=outcome, error=None)
+    with np.load(tmp_path / "policy_steps.npz", allow_pickle=False) as data:
+        assert data["action_success"].tolist() == [False]
+        assert data["action_failure_reason"].tolist() == [
+            "IK failed: position_error=0.003243 m, rotation_error=0.01 rad"]
+        assert data["ik_position_error_m_valid"].tolist() == [True]
+        assert data["ik_rotation_error_rad_valid"].tolist() == [True]
+        assert data["ik_position_error_m"][0] == 0.003243
+        assert data["fixed_chunk_anchor_timestamp_valid"].tolist() == [True]
+        assert data["tcp_tracking_translation_request_m_valid"].tolist() == [
+            True]
+    summary = json.loads((tmp_path / "summary.json").read_text())
+    assert summary["termination_source"] == "action_failure"
+    assert summary["terminated"] is False
+    assert summary["truncated"] is False
+
+
+def test_successful_action_diagnostics_remain_available(tmp_path):
+    writer = _writer(tmp_path)
+    writer.finalize(runtime=None, summary={"event": "finished"}, error=None)
+    with np.load(tmp_path / "policy_steps.npz", allow_pickle=False) as data:
+        assert data["action_failure_reason"].tolist() == [""]
+        assert data["ik_position_error_m_valid"].tolist() == [True]
+        np.testing.assert_allclose(
+            data["requested_translation_m"], [[0.004, 0.0, 0.0]])
+
+
 def test_finalize_without_runtime_preserves_partial_diagnostics(tmp_path):
     writer = _writer(tmp_path)
     writer.finalize(
@@ -167,3 +223,23 @@ def test_offline_analysis_locates_contact_peak(tmp_path):
     assert report["robot_screw_contact_peak_N"] == 7.0
     assert report["robot_screw_contact_peak_s"] == 2 / 60
     assert report["robot_screw_contact_peak_action_index"] == 0
+
+
+
+def test_offline_analysis_all_zero_contact_has_no_fake_peak(tmp_path):
+    writer = _writer(tmp_path)
+    runtime = SimpleNamespace(
+        history=[
+            _snapshot(0.0, 0.0, True),
+            _snapshot(1 / 60, 0.0, False),
+            _snapshot(2 / 60, 0.0, True),
+        ],
+        events=[], policy_end_history_index=None)
+    writer.finalize(runtime=runtime, summary={}, error=None)
+    report = analyze_rollout(tmp_path, robot_contact_threshold_N=0.1)
+    assert report["first_abnormal_robot_screw_contact_s"] is None
+    assert report["robot_screw_contact_peak_N"] == 0.0
+    assert report["robot_screw_contact_peak_s"] is None
+    assert report["robot_screw_contact_peak_action_index"] is None
+    assert "peak_robot_screw_contact" not in {
+        item["event"] for item in report["key_event_context"]}

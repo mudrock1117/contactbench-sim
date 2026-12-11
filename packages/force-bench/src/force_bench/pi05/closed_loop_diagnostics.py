@@ -116,7 +116,7 @@ class Pi05ClosedLoopDiagnostics:
         if not self.replans or self.replans[-1]["replan_index"] != int(replan_index):
             raise RuntimeError("policy action is not aligned with the active replan")
         self.replans[-1]["executed_count"] += 1
-        self.steps.append({
+        step = {
             "action_index": int(action_index),
             "replan_index": int(replan_index),
             "chunk_action_index": int(chunk_action_index),
@@ -141,7 +141,19 @@ class Pi05ClosedLoopDiagnostics:
                 "strict_success") is True),
             "truncated": bool(info.get("truncated", False)),
             "simulation_timestamp": float(observation["timestamp"]),
-        })
+            "action_failure_reason": (
+                "" if bool(info.get("action_success", False))
+                else str(info.get("reason") or "unavailable")),
+        }
+        for key in (
+                "requested_translation_m", "applied_translation_m",
+                "requested_rotation_vector_rad",
+                "applied_rotation_vector_rad",
+                "tcp_tracking_translation_request_m",
+                "tcp_tracking_rotation_request_rad",
+                "fixed_chunk_anchor_timestamp"):
+            step[key] = diagnostic.get(key)
+        self.steps.append(step)
 
     @staticmethod
     def _stack(rows, key, dtype=np.float64):
@@ -195,12 +207,34 @@ class Pi05ClosedLoopDiagnostics:
         }
         arrays = {key: self._stack(rows, key, dtype)
                   for key, dtype in scalar.items()}
-        for key in ("ik_position_error_m", "ik_rotation_error_rad"):
+        for key in (
+                "ik_position_error_m", "ik_rotation_error_rad",
+                "fixed_chunk_anchor_timestamp"):
             arrays[key] = np.asarray([
                 np.nan if row[key] is None else row[key] for row in rows],
                 dtype=np.float64)
             arrays[f"{key}_valid"] = np.asarray(
                 [row[key] is not None for row in rows], dtype=bool)
+        for key in (
+                "requested_translation_m", "applied_translation_m",
+                "requested_rotation_vector_rad",
+                "applied_rotation_vector_rad",
+                "tcp_tracking_translation_request_m",
+                "tcp_tracking_rotation_request_rad"):
+            values = np.full((len(rows), 3), np.nan, dtype=np.float64)
+            valid = np.zeros(len(rows), dtype=bool)
+            for index, row in enumerate(rows):
+                value = row[key]
+                if value is None:
+                    continue
+                vector = np.asarray(value, dtype=np.float64)
+                if vector.shape == (3,):
+                    values[index] = vector
+                    valid[index] = True
+            arrays[key] = values
+            arrays[f"{key}_valid"] = valid
+        arrays["action_failure_reason"] = np.asarray(
+            [row["action_failure_reason"] for row in rows], dtype=np.str_)
         arrays.update(
             raw_action_10d=self._stack(rows, "raw_action", np.float32),
             target_tcp_world=self._stack(rows, "target_tcp"),
@@ -347,7 +381,8 @@ def analyze_rollout(root, *, robot_contact_threshold_N=0.1,
     timestamp = p["timestamp"]
     force = p["robot_screw_contact_force_N"]
     above = np.flatnonzero(force > float(robot_contact_threshold_N))
-    peak = int(np.argmax(force)) if len(force) else None
+    peak = int(np.argmax(force)) if len(above) else None
+    force_max = float(np.max(force)) if len(force) else None
     inserted = np.asarray(p["valid_insertion"], dtype=bool)
     valid = np.flatnonzero(inserted)
     interruptions = []
@@ -411,8 +446,7 @@ def analyze_rollout(root, *, robot_contact_threshold_N=0.1,
         "robot_contact_threshold_N": float(robot_contact_threshold_N),
         "first_abnormal_robot_screw_contact_s":
             None if not len(above) else float(timestamp[above[0]]),
-        "robot_screw_contact_peak_N":
-            None if peak is None else float(force[peak]),
+        "robot_screw_contact_peak_N": force_max,
         "robot_screw_contact_peak_s":
             None if peak is None else float(timestamp[peak]),
         "robot_screw_contact_peak_action_index":
