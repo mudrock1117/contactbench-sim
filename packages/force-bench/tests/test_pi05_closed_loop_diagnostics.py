@@ -82,6 +82,29 @@ def _writer(tmp_path, *, action_success=True):
             "tcp_tracking_rotation_request_rad":
                 np.asarray([0.0, 0.01, 0.0]),
             "fixed_chunk_anchor_timestamp": 0.0,
+            "ik_solution_finite": True,
+            "ik_position_within_tolerance": True,
+            "ik_rotation_within_tolerance": True,
+            "ik_lower_limits_ok": True,
+            "ik_upper_limits_ok": action_success,
+            "ik_joint_limits_ok": action_success,
+            "ik_solution_q": np.asarray(
+                [2.1, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+                if not action_success else np.ones(7)),
+            "ik_joint_lower": np.full(7, -1.9999),
+            "ik_joint_upper": np.full(7, 1.9999),
+            "ik_joint_margin_to_lower_rad": np.asarray(
+                [4.0999, 2.9999, 2.9999, 2.9999, 2.9999, 2.9999, 2.9999]
+                if not action_success else np.full(7, 2.9999)),
+            "ik_joint_margin_to_upper_rad": np.asarray(
+                [-0.1001, 0.9999, 0.9999, 0.9999, 0.9999, 0.9999, 0.9999]
+                if not action_success else np.full(7, 0.9999)),
+            "ik_joint_violation_indices": np.asarray(
+                [0] if not action_success else [], dtype=np.int64),
+            "ik_joint_violation_directions": np.asarray(
+                ["upper"] if not action_success else [], dtype="<U5"),
+            "ik_joint_violation_magnitude_rad": np.asarray(
+                [0.1001] if not action_success else [], dtype=np.float64),
         },
         "evaluation": {},
     }
@@ -181,6 +204,17 @@ def test_action_failure_reason_and_ik_evidence_are_pickle_free(tmp_path):
         assert data["fixed_chunk_anchor_timestamp_valid"].tolist() == [True]
         assert data["tcp_tracking_translation_request_m_valid"].tolist() == [
             True]
+        assert data["ik_solution_finite"].tolist() == [True]
+        assert data["ik_joint_limits_ok"].tolist() == [False]
+        assert data["ik_solution_q"].shape == (1, 7)
+        assert data["ik_solution_q_valid"].tolist() == [True]
+        np.testing.assert_allclose(
+            data["ik_joint_margin_to_upper_rad"][0, 0], -0.1001)
+        assert data["ik_joint_violation_count"].tolist() == [1]
+        assert data["ik_joint_violation_indices"][0, 0] == 0
+        assert data["ik_joint_violation_directions"][0, 0] == "upper"
+        np.testing.assert_allclose(
+            data["ik_joint_violation_magnitude_rad"][0, 0], 0.1001)
     summary = json.loads((tmp_path / "summary.json").read_text())
     assert summary["termination_source"] == "action_failure"
     assert summary["terminated"] is False
@@ -193,6 +227,9 @@ def test_successful_action_diagnostics_remain_available(tmp_path):
     with np.load(tmp_path / "policy_steps.npz", allow_pickle=False) as data:
         assert data["action_failure_reason"].tolist() == [""]
         assert data["ik_position_error_m_valid"].tolist() == [True]
+        assert data["ik_joint_limits_ok"].tolist() == [True]
+        assert data["ik_joint_violation_count"].tolist() == [0]
+        assert data["ik_joint_violation_valid"].tolist() == [True]
         np.testing.assert_allclose(
             data["requested_translation_m"], [[0.004, 0.0, 0.0]])
 

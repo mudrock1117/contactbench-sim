@@ -137,8 +137,9 @@ def test_relative_pose_frames_and_rotation_units():
 
 
 class FakeIK:
-    def __init__(self, fail=False):
+    def __init__(self, fail=False, solution=None):
         self.fail = fail
+        self.solution = solution
         self.joint_q = Array(np.zeros((1, 9)))
         self.model = SimpleNamespace(joint_limit_lower=Array(np.full(9, -2.0)),
                                      joint_limit_upper=Array(np.full(9, 2.0)))
@@ -151,7 +152,9 @@ class FakeIK:
         if self.fail:
             return np.full(9, np.nan)
         self._tcp = np.r_[position, quaternion]
-        answer = np.r_[np.full(7, 1.0), 0.0, 0.0]
+        answer = (
+            np.r_[np.full(7, 1.0), 0.0, 0.0]
+            if self.solution is None else np.asarray(self.solution, dtype=float))
         self.joint_q.assign(answer[None])
         return answer
 
@@ -159,13 +162,13 @@ class FakeIK:
         return self._tcp.copy()
 
 
-def _action_rig(fail=False):
+def _action_rig(fail=False, solution=None):
     body = np.array([[0, 0, 0, 0, 0, 0, 1]], dtype=float)
     return SimpleNamespace(
         model=SimpleNamespace(body_label=["fr3/fr3_link7"],
                               joint_limit_lower=Array(np.full(9, -2.0)),
                               joint_limit_upper=Array(np.full(9, 2.0))),
-        ik=FakeIK(fail),
+        ik=FakeIK(fail, solution),
         s0=SimpleNamespace(
             body_q=Array(body),
             joint_q=Array(np.r_[np.zeros(7), 0.02, 0.02])),
@@ -231,6 +234,53 @@ def test_eef_ik_failure_does_not_mutate_robot_command():
     result = EndEffectorActionAdapter(rig).apply(np.zeros(7), control_dt=1 / 12)
     assert not result.success and "IK failed" in result.reason
     np.testing.assert_array_equal(rig.control.joint_target_q.numpy(), before)
+
+
+def test_eef_ik_residual_pass_with_joint_limit_failure_is_attributed():
+    solution = np.r_[2.1, np.full(6, 1.0), 0.0, 0.0]
+    rig = _action_rig(solution=solution)
+    result = EndEffectorActionAdapter(rig).apply(
+        np.zeros(7), control_dt=1 / 12)
+    assert not result.success
+    assert "joint_limit_violation" in result.reason
+    assert "position_tolerance" not in result.reason
+    assert "rotation_tolerance" not in result.reason
+    diagnostics = result.diagnostics
+    assert diagnostics["ik_solution_finite"] is True
+    assert diagnostics["ik_position_within_tolerance"] is True
+    assert diagnostics["ik_rotation_within_tolerance"] is True
+    assert diagnostics["ik_upper_limits_ok"] is False
+    assert diagnostics["ik_joint_limits_ok"] is False
+    assert diagnostics["ik_joint_violation_indices"].tolist() == [0]
+    assert diagnostics["ik_joint_violation_directions"].tolist() == ["upper"]
+    assert diagnostics["ik_joint_violation_magnitude_rad"][0] == pytest.approx(
+        2.1 - (2.0 - EndEffectorActionConfig().joint_margin_rad))
+
+
+def test_eef_nonfinite_ik_solution_is_attributed_without_limit_claim():
+    rig = _action_rig(fail=True)
+    result = EndEffectorActionAdapter(rig).apply(
+        np.zeros(7), control_dt=1 / 12)
+    assert not result.success
+    assert "nonfinite_solution" in result.reason
+    assert "joint_limit_violation" not in result.reason
+    diagnostics = result.diagnostics
+    assert diagnostics["ik_solution_finite"] is False
+    assert diagnostics["ik_joint_limits_ok"] is False
+    assert diagnostics["ik_joint_violation_indices"].size == 0
+
+
+def test_eef_valid_ik_feasibility_diagnostics_preserve_command():
+    rig = _action_rig()
+    result = EndEffectorActionAdapter(rig).apply(
+        np.zeros(7), control_dt=1 / 12)
+    assert result.success
+    diagnostics = result.diagnostics
+    assert diagnostics["ik_solution_finite"] is True
+    assert diagnostics["ik_position_within_tolerance"] is True
+    assert diagnostics["ik_rotation_within_tolerance"] is True
+    assert diagnostics["ik_joint_limits_ok"] is True
+    np.testing.assert_allclose(diagnostics["ik_solution_q"], 1.0)
 
 
 def test_joint_action_interface_remains_9d_and_clips_limits():

@@ -206,16 +206,73 @@ class EndEffectorActionAdapter:
         rotation_error = float(np.arccos(np.clip((np.trace(fk[:3, :3].T @ target[:3, :3]) - 1) / 2, -1, 1)))
         lower = np.asarray(self.rig.ik.model.joint_limit_lower.numpy()[:7], float) + cfg.joint_margin_rad
         upper = np.asarray(self.rig.ik.model.joint_limit_upper.numpy()[:7], float) - cfg.joint_margin_rad
-        valid = (np.isfinite(q_solution[:7]).all() and position_error <= cfg.ik_position_tolerance_m
-                 and rotation_error <= cfg.ik_rotation_tolerance_rad
-                 and np.all(q_solution[:7] >= lower) and np.all(q_solution[:7] <= upper))
+        solution = np.asarray(q_solution[:7], dtype=float)
+        ik_solution_finite = bool(np.isfinite(solution).all())
+        ik_position_within_tolerance = bool(
+            position_error <= cfg.ik_position_tolerance_m)
+        ik_rotation_within_tolerance = bool(
+            rotation_error <= cfg.ik_rotation_tolerance_rad)
+        ik_lower_limits_ok = bool(
+            ik_solution_finite and np.all(solution >= lower))
+        ik_upper_limits_ok = bool(
+            ik_solution_finite and np.all(solution <= upper))
+        ik_joint_limits_ok = bool(
+            ik_lower_limits_ok and ik_upper_limits_ok)
+        margin_to_lower = solution - lower
+        margin_to_upper = upper - solution
+        lower_violation = (
+            np.isfinite(solution) & (solution < lower))
+        upper_violation = (
+            np.isfinite(solution) & (solution > upper))
+        violation_mask = lower_violation | upper_violation
+        violation_indices = np.flatnonzero(violation_mask).astype(np.int64)
+        violation_directions = np.asarray([
+            "lower" if lower_violation[index] else "upper"
+            for index in violation_indices], dtype="<U5")
+        violation_magnitudes = np.asarray([
+            lower[index] - solution[index]
+            if lower_violation[index] else solution[index] - upper[index]
+            for index in violation_indices], dtype=np.float64)
+        ik_diagnostics = {
+            "ik_solution_finite": ik_solution_finite,
+            "ik_position_within_tolerance": ik_position_within_tolerance,
+            "ik_rotation_within_tolerance": ik_rotation_within_tolerance,
+            "ik_lower_limits_ok": ik_lower_limits_ok,
+            "ik_upper_limits_ok": ik_upper_limits_ok,
+            "ik_joint_limits_ok": ik_joint_limits_ok,
+            "ik_solution_q": solution.copy(),
+            "ik_joint_lower": lower.copy(),
+            "ik_joint_upper": upper.copy(),
+            "ik_joint_margin_to_lower_rad": margin_to_lower.copy(),
+            "ik_joint_margin_to_upper_rad": margin_to_upper.copy(),
+            "ik_joint_violation_indices": violation_indices,
+            "ik_joint_violation_directions": violation_directions,
+            "ik_joint_violation_magnitude_rad": violation_magnitudes,
+        }
+        valid = (
+            ik_solution_finite
+            and ik_position_within_tolerance
+            and ik_rotation_within_tolerance
+            and ik_joint_limits_ok)
         if not valid:
+            failed_conditions = []
+            if not ik_solution_finite:
+                failed_conditions.append("nonfinite_solution")
+            if not ik_position_within_tolerance:
+                failed_conditions.append("position_tolerance")
+            if not ik_rotation_within_tolerance:
+                failed_conditions.append("rotation_tolerance")
+            if ik_solution_finite and not ik_joint_limits_ok:
+                failed_conditions.append("joint_limit_violation")
             self.rig.ik.joint_q.assign(seed)
             return ActionResult(
                 False, None, target_tcp=target, clipped=clipped,
-                reason=f"IK failed: position_error={position_error:.6g} m, "
-                       f"rotation_error={rotation_error:.6g} rad",
+                reason=(
+                    f"IK failed: {','.join(failed_conditions)}; "
+                    f"position_error={position_error:.6g} m; "
+                    f"rotation_error={rotation_error:.6g} rad"),
                 diagnostics={
+                    **ik_diagnostics,
                     "requested_translation_m": requested_translation,
                     "applied_translation_m": translation.copy(),
                     "translation_clip_m": translation - requested_translation,
@@ -251,9 +308,10 @@ class EndEffectorActionAdapter:
                 "applied_rotation_vector_rad": rotation.copy(),
                 "rotation_clip_rad": rotation - requested_rotation,
                 "requested_tcp_world": target.copy(),
+                **ik_diagnostics,
                 "ik_position_error_m": position_error,
                 "ik_rotation_error_rad": rotation_error,
-                "ik_joint_solution": q_solution[:7].copy(),
+                "ik_joint_solution": solution.copy(),
                 "executed_joint_target": arm.copy(),
                 "joint_velocity_clip_rad": arm - q_solution[:7],
                 "requested_gripper_width_m": float(action[6]),

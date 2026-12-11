@@ -151,7 +151,21 @@ class Pi05ClosedLoopDiagnostics:
                 "applied_rotation_vector_rad",
                 "tcp_tracking_translation_request_m",
                 "tcp_tracking_rotation_request_rad",
-                "fixed_chunk_anchor_timestamp"):
+                "fixed_chunk_anchor_timestamp",
+                "ik_solution_finite",
+                "ik_position_within_tolerance",
+                "ik_rotation_within_tolerance",
+                "ik_lower_limits_ok",
+                "ik_upper_limits_ok",
+                "ik_joint_limits_ok",
+                "ik_solution_q",
+                "ik_joint_lower",
+                "ik_joint_upper",
+                "ik_joint_margin_to_lower_rad",
+                "ik_joint_margin_to_upper_rad",
+                "ik_joint_violation_indices",
+                "ik_joint_violation_directions",
+                "ik_joint_violation_magnitude_rad"):
             step[key] = diagnostic.get(key)
         self.steps.append(step)
 
@@ -233,6 +247,66 @@ class Pi05ClosedLoopDiagnostics:
                     valid[index] = True
             arrays[key] = values
             arrays[f"{key}_valid"] = valid
+        for key in (
+                "ik_solution_finite",
+                "ik_position_within_tolerance",
+                "ik_rotation_within_tolerance",
+                "ik_lower_limits_ok",
+                "ik_upper_limits_ok",
+                "ik_joint_limits_ok"):
+            arrays[key] = np.asarray([
+                False if row[key] is None else bool(row[key]) for row in rows
+            ], dtype=bool)
+            arrays[f"{key}_valid"] = np.asarray(
+                [row[key] is not None for row in rows], dtype=bool)
+        for key in (
+                "ik_solution_q", "ik_joint_lower", "ik_joint_upper",
+                "ik_joint_margin_to_lower_rad",
+                "ik_joint_margin_to_upper_rad"):
+            values = np.full((len(rows), 7), np.nan, dtype=np.float64)
+            valid = np.zeros(len(rows), dtype=bool)
+            for index, row in enumerate(rows):
+                value = row[key]
+                if value is None:
+                    continue
+                vector = np.asarray(value, dtype=np.float64)
+                if vector.shape == (7,):
+                    values[index] = vector
+                    valid[index] = True
+            arrays[key] = values
+            arrays[f"{key}_valid"] = valid
+        violation_indices = np.full((len(rows), 7), -1, dtype=np.int64)
+        violation_directions = np.full((len(rows), 7), "", dtype="<U5")
+        violation_magnitudes = np.full(
+            (len(rows), 7), np.nan, dtype=np.float64)
+        violation_count = np.zeros(len(rows), dtype=np.int64)
+        violation_valid = np.zeros(len(rows), dtype=bool)
+        for row_index, row in enumerate(rows):
+            indices = row["ik_joint_violation_indices"]
+            directions = row["ik_joint_violation_directions"]
+            magnitudes = row["ik_joint_violation_magnitude_rad"]
+            if indices is None or directions is None or magnitudes is None:
+                continue
+            indices = np.asarray(indices, dtype=np.int64)
+            directions = np.asarray(directions, dtype="<U5")
+            magnitudes = np.asarray(magnitudes, dtype=np.float64)
+            if not (indices.ndim == directions.ndim == magnitudes.ndim == 1
+                    and len(indices) == len(directions) == len(magnitudes)
+                    and len(indices) <= 7):
+                continue
+            count = len(indices)
+            violation_indices[row_index, :count] = indices
+            violation_directions[row_index, :count] = directions
+            violation_magnitudes[row_index, :count] = magnitudes
+            violation_count[row_index] = count
+            violation_valid[row_index] = True
+        arrays.update(
+            ik_joint_violation_indices=violation_indices,
+            ik_joint_violation_directions=violation_directions,
+            ik_joint_violation_magnitude_rad=violation_magnitudes,
+            ik_joint_violation_count=violation_count,
+            ik_joint_violation_valid=violation_valid,
+        )
         arrays["action_failure_reason"] = np.asarray(
             [row["action_failure_reason"] for row in rows], dtype=np.str_)
         arrays.update(
