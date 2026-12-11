@@ -206,16 +206,19 @@ def evaluate_phase_windows(policy, dataset, selections, *,
 
 
 def _horizon_action_errors(predicted, expert):
-    """Official action-error math on a real H-step prefix, without padding."""
+    """Official action-error math on real H-step prefixes, without padding."""
     predicted = np.asarray(predicted, dtype=np.float64)
     expert = np.asarray(expert, dtype=np.float64)
-    if (predicted.shape != expert.shape or predicted.ndim != 2
-            or predicted.shape[1] != ACTION_DIM
-            or predicted.shape[0] not in HORIZONS):
+    if (predicted.shape != expert.shape or predicted.ndim not in (2, 3)
+            or predicted.shape[-1] != ACTION_DIM
+            or predicted.shape[-2] not in HORIZONS):
         raise ValueError(
-            "phase actions must share shape [H,10] with H in {8,16,32}")
+            "phase actions must share shape [H,10] or [N,H,10] "
+            "with H in {8,16,32}")
     if not np.isfinite(predicted).all() or not np.isfinite(expert).all():
         raise ValueError("phase actions must be finite")
+    predicted = predicted.reshape(-1, ACTION_DIM)
+    expert = expert.reshape(-1, ACTION_DIM)
     delta = predicted - expert
     return {
         "absolute": np.abs(delta),
@@ -238,15 +241,32 @@ def _vector_metrics(values):
 
 
 def _phase_horizon_metrics(records, horizon, release_width_m):
-    predicted = np.concatenate(
+    for row in records:
+        if (np.shape(row["predicted_actions"]) !=
+                (ACTION_HORIZON, ACTION_DIM)
+                or np.shape(row["expert_actions"]) !=
+                (ACTION_HORIZON, ACTION_DIM)):
+            raise ValueError(
+                "phase records must preserve complete [32,10] action chunks")
+        if (np.shape(row["predicted_targets_world"]) !=
+                (ACTION_HORIZON, 4, 4)
+                or np.shape(row["expert_targets_world"]) !=
+                (ACTION_HORIZON, 4, 4)):
+            raise ValueError(
+                "phase records must preserve complete [32,4,4] world targets")
+    predicted_chunks = np.stack(
         [row["predicted_actions"][:horizon] for row in records], axis=0)
-    expert = np.concatenate(
+    expert_chunks = np.stack(
         [row["expert_actions"][:horizon] for row in records], axis=0)
-    predicted_world = np.concatenate(
+    predicted_world_chunks = np.stack(
         [row["predicted_targets_world"][:horizon] for row in records], axis=0)
-    expert_world = np.concatenate(
+    expert_world_chunks = np.stack(
         [row["expert_targets_world"][:horizon] for row in records], axis=0)
-    errors = _horizon_action_errors(predicted, expert)
+    errors = _horizon_action_errors(predicted_chunks, expert_chunks)
+    predicted = predicted_chunks.reshape(-1, ACTION_DIM)
+    expert = expert_chunks.reshape(-1, ACTION_DIM)
+    predicted_world = predicted_world_chunks.reshape(-1, 4, 4)
+    expert_world = expert_world_chunks.reshape(-1, 4, 4)
     predicted_release = predicted[:, 9] >= release_width_m
     expert_release = expert[:, 9] >= release_width_m
     endpoint_predicted = []
