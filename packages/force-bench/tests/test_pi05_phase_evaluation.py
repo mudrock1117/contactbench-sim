@@ -63,10 +63,10 @@ class _PhaseDataset:
 
 
 def _record(name="final_3s_static"):
-    expert = np.stack([_action() for _ in range(32)])
+    expert = np.stack([_action(width=0.02) for _ in range(32)])
     predicted = expert.copy()
     predicted[:, 2] = np.linspace(0.001, 0.032, 32)
-    predicted[:, 9] = 0.08
+    predicted[:, 9] = 0.031
     return {
         "phase_id": len(PHASES) - 1,
         "phase_name": name,
@@ -129,14 +129,14 @@ def test_phase_sampling_rejects_test_split_and_seed35():
 
 def test_release_counts_and_signed_world_z_error():
     record = _record()
-    values = _phase_horizon_metrics([record], 8, 0.078)
+    values = _phase_horizon_metrics([record], 8, 0.02916)
     assert values["predicted_early_release_count"] == 8
     assert values["predicted_missed_release_count"] == 0
     assert values["expert_release_slot_count"] == 0
     assert values["predicted_release_slot_count"] == 8
     assert values["signed_world_z_error_mm"]["mean"] > 0.0
-    assert values["predicted_gripper_width_mm"]["mean"] == pytest.approx(80.0)
-    assert values["expert_gripper_width_mm"]["mean"] == pytest.approx(30.0)
+    assert values["predicted_gripper_width_mm"]["mean"] == pytest.approx(31.0)
+    assert values["expert_gripper_width_mm"]["mean"] == pytest.approx(20.0)
 
 
 def test_static_metrics_separate_anchor_offset_from_internal_motion():
@@ -163,7 +163,7 @@ def test_phase_outputs_preserve_indices_actions_anchors_and_world_targets(tmp_pa
             "split": "validation",
             "sampling_protocol": "causal_v2_tolerant",
         },
-        release_width_m=0.078,
+        release_width_m=0.02916,
     )
     save_phase_outputs(tmp_path, evaluation, metrics)
     with np.load(tmp_path / "phase_windows.npz", allow_pickle=False) as data:
@@ -177,3 +177,21 @@ def test_phase_outputs_preserve_indices_actions_anchors_and_world_targets(tmp_pa
     assert report["split"] == "validation"
     assert report["phase_groups_are_diagnostic_not_expert_labels"] is True
     assert (tmp_path / "phase_summary.txt").is_file()
+
+
+@pytest.mark.parametrize("horizon", [8, 16, 32])
+def test_each_horizon_uses_exact_real_action_count(horizon):
+    values = _phase_horizon_metrics([_record()], horizon, 0.02916)
+    assert values["action_slot_count"] == horizon
+    assert values["predicted_early_release_count"] == horizon
+    assert values["predicted_missed_release_count"] == 0
+
+
+def test_official_full_chunk_error_contract_remains_32_steps():
+    from force_bench.pi05.official_evaluate import action_errors
+
+    with pytest.raises(ValueError, match=r"\[32,10\]"):
+        action_errors(
+            np.zeros((8, 10), np.float32),
+            np.zeros((8, 10), np.float32),
+        )

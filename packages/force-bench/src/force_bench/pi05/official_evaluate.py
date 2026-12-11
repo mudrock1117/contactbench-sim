@@ -322,7 +322,9 @@ def main(argv=None):
         "--phase-split", choices=("train", "validation"),
         default="validation")
     parser.add_argument("--phase-max-windows", type=int, default=32)
-    parser.add_argument("--release-width-m", type=float, default=0.078)
+    parser.add_argument(
+        "--release-width-m", type=float, default=0.02916,
+        help="expert/predicted total gripper width release threshold in metres")
     parser.add_argument("--device")
     parser.add_argument("--output", required=True)
     args = parser.parse_args(argv)

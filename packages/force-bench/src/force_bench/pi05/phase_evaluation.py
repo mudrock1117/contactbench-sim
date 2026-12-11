@@ -146,7 +146,7 @@ def _window_source(dataset, identity):
 
 
 def evaluate_phase_windows(policy, dataset, selections, *,
-                           random_seed=0, release_width_m=0.078,
+                           random_seed=0, release_width_m=0.02916,
                            progress_every=16, progress=print):
     if not 0.0 <= release_width_m <= 0.08:
         raise ValueError("release_width_m must be in [0,0.08]")
@@ -205,6 +205,28 @@ def evaluate_phase_windows(policy, dataset, selections, *,
     }
 
 
+def _horizon_action_errors(predicted, expert):
+    """Official action-error math on a real H-step prefix, without padding."""
+    predicted = np.asarray(predicted, dtype=np.float64)
+    expert = np.asarray(expert, dtype=np.float64)
+    if (predicted.shape != expert.shape or predicted.ndim != 2
+            or predicted.shape[1] != ACTION_DIM
+            or predicted.shape[0] not in HORIZONS):
+        raise ValueError(
+            "phase actions must share shape [H,10] with H in {8,16,32}")
+    if not np.isfinite(predicted).all() or not np.isfinite(expert).all():
+        raise ValueError("phase actions must be finite")
+    delta = predicted - expert
+    return {
+        "absolute": np.abs(delta),
+        "squared": np.square(delta),
+        "xyz_mm": np.linalg.norm(delta[:, :3], axis=1) * 1000.0,
+        "rotation_deg": _rotation_geodesic_deg(
+            predicted[:, 3:9], expert[:, 3:9]),
+        "gripper_mm": np.abs(delta[:, 9]) * 1000.0,
+    }
+
+
 def _vector_metrics(values):
     values = np.asarray(values, dtype=np.float64)
     return {
@@ -224,7 +246,7 @@ def _phase_horizon_metrics(records, horizon, release_width_m):
         [row["predicted_targets_world"][:horizon] for row in records], axis=0)
     expert_world = np.concatenate(
         [row["expert_targets_world"][:horizon] for row in records], axis=0)
-    errors = action_errors(predicted, expert)
+    errors = _horizon_action_errors(predicted, expert)
     predicted_release = predicted[:, 9] >= release_width_m
     expert_release = expert[:, 9] >= release_width_m
     endpoint_predicted = []
