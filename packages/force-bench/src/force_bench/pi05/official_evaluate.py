@@ -317,28 +317,35 @@ def main(argv=None):
     parser.add_argument("--time-bin-s", type=float, default=10.0)
     parser.add_argument("--progress-every", type=int, default=25)
     parser.add_argument("--expected-windows", type=int, default=1770)
+    parser.add_argument("--phase-evaluation", action="store_true")
+    parser.add_argument(
+        "--phase-split", choices=("train", "validation"),
+        default="validation")
+    parser.add_argument("--phase-max-windows", type=int, default=32)
+    parser.add_argument("--release-width-m", type=float, default=0.078)
     parser.add_argument("--device")
     parser.add_argument("--output", required=True)
     args = parser.parse_args(argv)
     if args.task != "tighten_screw_with_allen_key_from_table":
         raise ValueError("this evaluator is scoped to the Allen Key task")
-    if args.execution_horizon != EXECUTION_HORIZON:
-        raise ValueError("R2-E4-C evaluation requires execution_horizon=8")
+    if (not args.phase_evaluation
+            and args.execution_horizon != EXECUTION_HORIZON):
+        raise ValueError("complete evaluation requires execution_horizon=8")
+    if args.phase_evaluation and args.execution_horizon not in (8, 16, 32):
+        raise ValueError("phase evaluation execution_horizon must be 8, 16, or 32")
     config, policy = load_policy(
         args.profile, args.checkpoint, device=args.device,
         data_path=args.data, model_root=args.model_root,
         task=args.task, split_manifest=args.split_manifest,
         policy_hz=args.policy_hz)
+    split = args.phase_split if args.phase_evaluation else "validation"
     dataset = ContactBenchPi05Dataset(
         args.data, task=args.task, policy_hz=args.policy_hz,
-        split_manifest=args.split_manifest, split="validation")
-    if len(dataset) != args.expected_windows:
+        split_manifest=args.split_manifest, split=split)
+    if not args.phase_evaluation and len(dataset) != args.expected_windows:
         raise ValueError(
             f"validation window count mismatch: expected "
             f"{args.expected_windows}, got {len(dataset)}")
-    evaluation = evaluate_dataset(
-        policy, dataset, random_seed=args.random_seed,
-        progress_every=args.progress_every, time_bin_s=args.time_bin_s)
     protocol_path = (
         Path(args.checkpoint) / "assets" / config.data.asset_id
         / "contactbench_protocol.json")
@@ -346,26 +353,49 @@ def main(argv=None):
     metadata = {
         "checkpoint": str(Path(args.checkpoint).resolve()),
         "checkpoint_step": _checkpoint_step(args.checkpoint),
+        "normalization_asset_id": config.data.asset_id,
         "dataset_identity": protocol["dataset_identity"],
         "manifest_identity": protocol["split_manifest_identity"],
         "profile": args.profile,
-        "split": "validation",
+        "split": split,
         "random_seed": args.random_seed,
         "policy_hz": args.policy_hz,
         "physics_hz": 60,
         "prediction_horizon": ACTION_HORIZON,
-        "execution_horizon": EXECUTION_HORIZON,
+        "execution_horizon": args.execution_horizon,
         "sampling_protocol": protocol["sampling_protocol"],
     }
-    summary, per_episode, per_horizon = build_reports(
-        evaluation, metadata=metadata)
-    write_reports(
-        args.output, summary, per_episode, per_horizon,
-        evaluation["windows"])
-    if evaluation["failures"]:
-        raise RuntimeError(
-            f"{len(evaluation['failures'])} validation predictions failed; "
-            f"see {Path(args.output) / 'summary.json'}")
+    if args.phase_evaluation:
+        from .phase_evaluation import (
+            build_phase_metrics,
+            evaluate_phase_windows,
+            save_phase_outputs,
+            select_phase_windows,
+        )
+        selections = select_phase_windows(
+            dataset, maximum=args.phase_max_windows)
+        evaluation = evaluate_phase_windows(
+            policy, dataset, selections,
+            random_seed=args.random_seed,
+            release_width_m=args.release_width_m,
+            progress_every=args.progress_every)
+        metrics = build_phase_metrics(
+            evaluation, metadata=metadata,
+            release_width_m=args.release_width_m)
+        save_phase_outputs(args.output, evaluation, metrics)
+    else:
+        evaluation = evaluate_dataset(
+            policy, dataset, random_seed=args.random_seed,
+            progress_every=args.progress_every, time_bin_s=args.time_bin_s)
+        summary, per_episode, per_horizon = build_reports(
+            evaluation, metadata=metadata)
+        write_reports(
+            args.output, summary, per_episode, per_horizon,
+            evaluation["windows"])
+        if evaluation["failures"]:
+            raise RuntimeError(
+                f"{len(evaluation['failures'])} validation predictions failed; "
+                f"see {Path(args.output) / 'summary.json'}")
     return 0
 
 
