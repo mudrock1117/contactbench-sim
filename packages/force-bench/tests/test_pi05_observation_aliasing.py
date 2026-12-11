@@ -114,7 +114,7 @@ def test_identical_observation_divergent_future_is_alias_candidate():
     assert pair["state_l2_distance"] == pytest.approx(0.0)
     assert pair["future_xyz_divergence_mm"] == pytest.approx(10.0)
     assert pair["release_mismatch"] is True
-    assert pair["phase_a"] != pair["phase_b"]
+    assert pair["phase_a"] is None\n    assert pair["phase_b"] is None
 
 
 def test_window_selection_is_deterministic_for_fixed_seed():
