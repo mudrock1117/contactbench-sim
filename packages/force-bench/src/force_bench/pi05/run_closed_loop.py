@@ -16,6 +16,10 @@ from force_bench.policy.evaluation import CardRetrievalPolicyEvaluator, AllenKey
 from force_bench.robot.eef_action import pose_xyzw_to_matrix, relative_eef_history
 from .closed_loop_diagnostics import (
     Pi05ClosedLoopDiagnostics, decoded_targets)
+from .progress_memory import (
+    MeasuredPathMemory, STATE_CONTRACT_LEGACY,
+    STATE_CONTRACT_PROGRESS24, state_dim_for_contract,
+)
 
 
 def _policy_stream(observation):
@@ -27,7 +31,7 @@ def _policy_stream(observation):
     return observation
 
 
-def _model_input(observation):
+def _model_input(observation, *, state_contract=STATE_CONTRACT_LEGACY, memory=None):
     stream = _policy_stream(observation)
     rgb = np.asarray(stream["rgb"], np.uint8)
     if rgb.shape != (3, 240, 320) or not bool(stream["rgb_valid"]):
@@ -36,16 +40,31 @@ def _model_input(observation):
         raise RuntimeError("future wrist RGB is not allowed")
     pose = pose_xyzw_to_matrix(observation["tcp_pose_world_xyzw"])
     width = float(observation["robot_joint_position"][7:9].sum())
-    state = relative_eef_history(
+    state10 = relative_eef_history(
         pose[None], np.asarray([width]), pose)[0].astype(np.float32)
+    if state_contract == STATE_CONTRACT_PROGRESS24:
+        if memory is None:
+            raise RuntimeError("R3-A1 state contract requires measured path memory")
+        state = np.concatenate((state10, memory.snapshot())).astype(np.float32)
+    else:
+        state = state10
+    expected_dim = state_dim_for_contract(state_contract)
+    if state.shape != (expected_dim,):
+        raise RuntimeError(
+            f"state contract {state_contract!r} produced {state.shape}, "
+            f"expected ({expected_dim},)")
     return rgb, state, stream
 
 
-def _request(conn, observation, policy_hz):
-    rgb, state, stream = _model_input(observation)
+def _request(conn, observation, policy_hz, *, state_contract=STATE_CONTRACT_LEGACY, memory=None):
+    rgb, state, stream = _model_input(
+        observation, state_contract=state_contract, memory=memory)
     started = time.perf_counter()
-    send_arrays(conn, {"rgb_wrist": rgb, "state": state,
-                       "policy_hz": np.asarray(policy_hz, np.int32)})
+    send_arrays(conn, {
+        "rgb_wrist": rgb, "state": state,
+        "policy_hz": np.asarray(policy_hz, np.int32),
+        "state_contract": np.frombuffer(state_contract.encode(), dtype=np.uint8),
+    })
     response = receive_arrays(conn)
     elapsed = time.perf_counter() - started
     if "error" in response:
@@ -91,6 +110,9 @@ def main(argv=None):
     p.add_argument("--port", type=int, default=8767)
     p.add_argument("--execution-horizon", type=int, default=8)
     p.add_argument("--policy-hz", type=int, choices=(12,24))
+    p.add_argument("--state-contract", choices=(
+        STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24),
+        default=STATE_CONTRACT_LEGACY)
     p.add_argument("--max-fast-steps", type=int)
     p.add_argument("--time-limit-s", type=float, default=60.0)
     p.add_argument("--strict-qa", action="store_true")
@@ -141,9 +163,12 @@ def main(argv=None):
         "policy_hz": policy_hz, "physics_hz": 60,
         "time_limit_s": a.time_limit_s, "task": a.scene,
         "strict_qa_requested": bool(a.strict_qa),
+        "state_contract": a.state_contract,
+        "state_dim": state_dim_for_contract(a.state_contract),
     }
     failure = None
     full_state_recorder = None
+    path_memory = None
     full_state_path = (
         Path(a.output) / "rollout_states.npz"
         if a.record_full_state else None)
@@ -153,6 +178,20 @@ def main(argv=None):
     }
     try:
         observation = env.reset()
+        if a.state_contract == STATE_CONTRACT_PROGRESS24:
+            path_memory = MeasuredPathMemory()
+            path_memory.reset(
+                observation["tcp_pose_world_xyzw"],
+                float(observation["robot_joint_position"][7:9].sum()),
+                observation["timestamp"])
+
+            def update_path_memory(_state, timestamp):
+                path_memory.update(
+                    env.tcp_adapter.actual_tcp_pose(),
+                    float(np.asarray(env.rig.s0.joint_q.numpy())[7:9].sum()),
+                    timestamp)
+
+            env.add_physics_frame_observer(update_path_memory)
         if full_state_path is not None:
             full_state_recorder = FullStateRecorder(
                 env.rig.model, full_state_path)
@@ -164,7 +203,8 @@ def main(argv=None):
             anchor = env.tcp_adapter.actual_tcp_transform().copy()
             width = float(observation["robot_joint_position"][7:9].sum())
             actions, state, rgb, stream, request_elapsed = _request(
-                conn, observation, policy_hz)
+                conn, observation, policy_hz,
+                state_contract=a.state_contract, memory=path_memory)
             targets = target_widths = None
             if writer is not None:
                 targets, target_widths = decoded_targets(anchor, actions)
@@ -221,6 +261,8 @@ def main(argv=None):
             "replans": replans, "policy_hz": policy_hz,
             "physics_hz": 60, "time_limit_s": a.time_limit_s,
             "task": a.scene, "strict_qa_requested": bool(a.strict_qa),
+            "state_contract": a.state_contract,
+            "state_dim": state_dim_for_contract(a.state_contract),
             "rollout_states": (
                 str(full_state_path) if full_state_path is not None else None),
             **last_outcome,

@@ -301,6 +301,9 @@ def main(argv=None):
     from .config import DEFAULT_DATA, DEFAULT_MODEL_ROOT, PROFILE_CHOICES
     from .dataset import ContactBenchPi05Dataset
     from .inference import load_policy
+    from .progress_memory import (
+        STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
+    )
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--profile", choices=PROFILE_CHOICES,
@@ -313,6 +316,9 @@ def main(argv=None):
                         default="tighten_screw_with_allen_key_from_table")
     parser.add_argument("--policy-hz", type=int, choices=(12, 24), default=24)
     parser.add_argument("--execution-horizon", type=int, default=8)
+    parser.add_argument("--state-contract", choices=(
+        STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24),
+        default=STATE_CONTRACT_LEGACY)
     parser.add_argument("--random-seed", type=int, default=0)
     parser.add_argument("--time-bin-s", type=float, default=10.0)
     parser.add_argument("--progress-every", type=int, default=25)
@@ -339,11 +345,12 @@ def main(argv=None):
         args.profile, args.checkpoint, device=args.device,
         data_path=args.data, model_root=args.model_root,
         task=args.task, split_manifest=args.split_manifest,
-        policy_hz=args.policy_hz)
+        policy_hz=args.policy_hz, state_contract=args.state_contract)
     split = args.phase_split if args.phase_evaluation else "validation"
     dataset = ContactBenchPi05Dataset(
         args.data, task=args.task, policy_hz=args.policy_hz,
-        split_manifest=args.split_manifest, split=split)
+        split_manifest=args.split_manifest, split=split,
+        state_contract=args.state_contract)
     if not args.phase_evaluation and len(dataset) != args.expected_windows:
         raise ValueError(
             f"validation window count mismatch: expected "
@@ -366,6 +373,8 @@ def main(argv=None):
         "prediction_horizon": ACTION_HORIZON,
         "execution_horizon": args.execution_horizon,
         "sampling_protocol": protocol["sampling_protocol"],
+        "state_contract": args.state_contract,
+        "state_dim": int(dataset.state_dim),
     }
     if args.phase_evaluation:
         from .phase_evaluation import (

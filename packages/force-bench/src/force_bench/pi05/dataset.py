@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+from pathlib import Path
 import numpy as np
 
 from force_bench.data.dataset import EpisodeWindowDataset, WindowSpec
@@ -12,6 +13,10 @@ from force_bench.dp.official_dataset import _pose_matrix, resolve_episode_splits
 from force_bench.robot.eef_action import encode_relative_eef, relative_eef_history
 from .official import activate_openpi
 from .action_protocol import sample_action_window
+from .progress_memory import (
+    STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
+    build_measured_path_memory, causal_memory_at, state_dim_for_contract,
+)
 
 CARD_PROMPT = "pick up the thin object on the table"
 ALLEN_KEY_PROMPT = "tighten the screw with the Allen key."
@@ -31,7 +36,13 @@ PHYSICS_HZ = 60
 class ContactBenchPi05Dataset:
     """One causal wrist observation and 32 fixed-anchor 10D EEF targets."""
 
-    def __init__(self, data_path, *, success_only=True, prompt=None, task="retrieve_card_from_deck", policy_hz=None, split_manifest=None, split="train"):
+    def __init__(self, data_path, *, success_only=True, prompt=None, task="retrieve_card_from_deck", policy_hz=None, split_manifest=None, split="train", state_contract=STATE_CONTRACT_LEGACY):
+        state_contract = str(state_contract)
+        state_dim_for_contract(state_contract)
+        if state_contract == STATE_CONTRACT_PROGRESS24 and split == "test":
+            raise ValueError("Seed35/test split is sealed for R3-A1")
+        if state_contract == STATE_CONTRACT_PROGRESS24 and task != "tighten_screw_with_allen_key_from_table":
+            raise ValueError("R3-A1 measured path memory is Allen Key only")
         if task not in TASK_SPECS:
             raise ValueError(f"unsupported pi0.5 task {task!r}")
         spec = TASK_SPECS[task]
@@ -43,9 +54,19 @@ class ContactBenchPi05Dataset:
         timing = PolicyTimeConfig(
             physics_hz=PHYSICS_HZ, policy_hz=policy_hz,
             observation_horizon=1, action_horizon=ACTION_HORIZON)
+        episode_paths = (
+            resolve_episode_splits(
+                data_path, split_manifest, val_ratio=0.0, seed=0,
+                success_only=success_only)[split]
+            if split_manifest else discover_episodes(
+                data_path, success_only=success_only))
+        if state_contract == STATE_CONTRACT_PROGRESS24:
+            for episode_path in episode_paths:
+                parts = {part.lower() for part in Path(episode_path).parts}
+                if parts & {"seed35", "seed_35"}:
+                    raise ValueError("Seed35 is sealed and cannot be used by R3-A1")
         self.base = EpisodeWindowDataset(
-            (resolve_episode_splits(data_path, split_manifest, val_ratio=0.0, seed=0, success_only=success_only)[split]
-             if split_manifest else discover_episodes(data_path, success_only=success_only)),
+            episode_paths,
             WindowSpec(
                 observation_horizon=1, action_horizon=ACTION_HORIZON,
                 camera_name="wrist", include_privileged=False,
@@ -57,11 +78,25 @@ class ContactBenchPi05Dataset:
         self.task = task
         self.policy_hz = policy_hz
         self.split = split
+        self.state_contract = state_contract
+        self.state_dim = state_dim_for_contract(state_contract)
         self.episodes = {}
+        self._progress_memory = {}
         for item in self.base.episodes:
             ep = item["episode"]
+            if (self.state_contract == STATE_CONTRACT_PROGRESS24
+                    and int(ep.metadata.get("seed", -1)) == 35):
+                raise ValueError("Seed35 is sealed and cannot be used by R3-A1")
             validate_eef_episode_arrays(ep.arrays, len(ep["actions"]))
-            self.episodes[str(ep.metadata["episode_id"])] = ep
+            episode_id = str(ep.metadata["episode_id"])
+            self.episodes[episode_id] = ep
+            if self.state_contract == STATE_CONTRACT_PROGRESS24:
+                count = len(ep["actions"])
+                memory_times, memory_values = build_measured_path_memory(
+                    ep["action_anchor_tcp_pose_world_xyzw"][:count],
+                    ep["action_anchor_gripper_width_m"][:count],
+                    ep["timestamps"][:count])
+                self._progress_memory[episode_id] = (memory_times, memory_values)
 
     def __len__(self):
         return len(self.base)
@@ -91,8 +126,17 @@ class ContactBenchPi05Dataset:
                 ep["action_gripper_width_m"][i])
             for i in indices]).astype(np.float32)
         anchor_width = float(ep["action_anchor_gripper_width_m"][anchor_index])
-        state = relative_eef_history(
+        state10 = relative_eef_history(
             anchor[None], np.asarray([anchor_width]), anchor)[0].astype(np.float32)
+        if self.state_contract == STATE_CONTRACT_PROGRESS24:
+            memory, memory_index = causal_memory_at(
+                *self._progress_memory[str(sample["episode_id"])], anchor_s)
+            state = np.concatenate((state10, memory)).astype(np.float32)
+        else:
+            memory_index = None
+            state = state10
+        if state.shape != (self.state_dim,):
+            raise RuntimeError(f"state contract produced invalid shape {state.shape}")
         rgb = np.asarray(sample["rgb"], dtype=np.uint8)
         if rgb.shape != (1, 3, 240, 320):
             raise ValueError(f"expected causal wrist RGB [1,3,240,320], got {rgb.shape}")
@@ -111,6 +155,10 @@ class ContactBenchPi05Dataset:
             "policy_hz": np.float32(self.policy_hz),
             "task": self.task,
             "action_representation": ACTION_REPRESENTATION,
+            "state_contract": self.state_contract,
+            "state_dim": np.int32(self.state_dim),
+            "progress_memory_source_index": (
+                np.int64(-1) if memory_index is None else np.int64(memory_index)),
             "rgb_hz": np.float32(24.0),
         }
 
@@ -131,8 +179,11 @@ class ContactBenchInputs(transforms.DataTransformFn):
         if image.shape != (240, 320, 3):
             raise ValueError(f"wrist_rgb must be HWC uint8 [240,320,3], got {image.shape}")
         blank = np.zeros_like(image)
+        state = np.asarray(data["state"], dtype=np.float32)
+        if state.ndim != 1 or state.shape[0] not in (10, 24) or not np.isfinite(state).all():
+            raise ValueError(f"state must be finite shape [10] or [24], got {state.shape}")
         result = {
-            "state": np.asarray(data["state"], dtype=np.float32),
+            "state": state,
             "image": {
                 "base_0_rgb": blank,
                 "left_wrist_0_rgb": image,

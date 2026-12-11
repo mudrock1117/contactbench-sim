@@ -10,6 +10,9 @@ from force_bench.dp.transport import receive_arrays, send_arrays
 from .config import DEFAULT_DATA, DEFAULT_MODEL_ROOT, PROFILE_CHOICES
 from .dataset import TASK_SPECS
 from .inference import load_policy
+from .progress_memory import (
+    STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24, state_dim_for_contract,
+)
 
 
 def main(argv=None):
@@ -24,17 +27,23 @@ def main(argv=None):
     p.add_argument("--task", choices=tuple(TASK_SPECS), default="retrieve_card_from_deck")
     p.add_argument("--split-manifest")
     p.add_argument("--policy-hz", type=int, choices=(12,24))
+    p.add_argument("--state-contract", choices=(
+        STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24),
+        default=STATE_CONTRACT_LEGACY)
     a = p.parse_args(argv)
     configured_hz = int(TASK_SPECS[a.task]["policy_hz"] if a.policy_hz is None else a.policy_hz)
-    _, policy = load_policy(
+    config, policy = load_policy(
         a.profile, a.checkpoint, device=a.device,
         data_path=a.data, model_root=a.model_root,
-        task=a.task, split_manifest=a.split_manifest, policy_hz=a.policy_hz)
+        task=a.task, split_manifest=a.split_manifest, policy_hz=a.policy_hz,
+        state_contract=a.state_contract)
     print(json.dumps({
         "event": "ready", "port": a.port,
         "implementation": "Physical-Intelligence/openpi@15a9616",
         "action_shape": [32, 10], "policy_hz": configured_hz,
         "task": a.task, "prompt": TASK_SPECS[a.task]["prompt"],
+        "state_contract": a.state_contract,
+        "state_dim": state_dim_for_contract(a.state_contract),
     }), flush=True)
     with socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -52,13 +61,26 @@ def main(argv=None):
                         wrist = np.asarray(request["rgb_wrist"], np.uint8)
                         state = np.asarray(request["state"], np.float32)
                         request_hz = int(np.asarray(request["policy_hz"]).item())
+                        request_contract = bytes(np.asarray(
+                            request["state_contract"], np.uint8)).decode()
                         if request_hz != configured_hz:
                             raise ValueError(
                                 f"policy_hz mismatch: server={configured_hz}, client={request_hz}")
+                        if request_contract != a.state_contract:
+                            raise ValueError(
+                                "state contract mismatch: "
+                                f"expected={a.state_contract!r}, actual={request_contract!r}, "
+                                f"expected_state_dim={state_dim_for_contract(a.state_contract)}, "
+                                f"actual_state_dim={state.shape[0] if state.ndim == 1 else state.shape}, "
+                                f"asset_id={config.data.asset_id!r}")
                         if wrist.shape != (3, 240, 320):
                             raise ValueError(f"rgb_wrist has shape {wrist.shape}")
-                        if state.shape != (10,):
-                            raise ValueError(f"state has shape {state.shape}")
+                        expected_dim = state_dim_for_contract(a.state_contract)
+                        if state.shape != (expected_dim,):
+                            raise ValueError(
+                                f"state dimension mismatch: expected={expected_dim}, "
+                                f"actual={state.shape}, contract={a.state_contract!r}, "
+                                f"asset_id={_.data.asset_id!r}")
                         result = policy.infer({
                             "wrist_rgb": wrist.transpose(1, 2, 0),
                             "state": state,

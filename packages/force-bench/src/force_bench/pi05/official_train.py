@@ -12,6 +12,9 @@ from .config import (DEFAULT_DATA, DEFAULT_MODEL_ROOT, PROFILE_CHOICES,
 from .official import activate_openpi
 from .compute_norm_stats import write_protocol_metadata
 from .inference import _validate_protocol_metadata
+from .progress_memory import (
+    STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
+)
 
 
 def _training_contract(profile, config):
@@ -36,6 +39,13 @@ def _training_contract(profile, config):
         "num_workers": int(config.num_workers),
         "ema_decay": config.ema_decay,
         "freeze_filter": repr(config.freeze_filter),
+        "state_dim": int(config.policy_metadata["state_dim"]),
+        "state_contract": str(config.policy_metadata["state_contract"]),
+        "progress_memory_version": config.policy_metadata["progress_memory_version"],
+        "model_init": str(config.policy_metadata["model_init"]),
+        "warm_start_checkpoint": config.policy_metadata["warm_start_checkpoint"],
+        "optimizer_restored": False,
+        "normalizer_restored": False,
     }
 
 
@@ -51,6 +61,7 @@ def _load_and_validate_protocol(config):
         asset_id=config.data.asset_id,
         expected_policy_hz=config.policy_metadata["policy_hz"],
         expected_task=config.policy_metadata["task"],
+        expected_state_contract=config.policy_metadata["state_contract"],
     )
     expected_dataset = str(Path(config.data.data_path).resolve())
     expected_manifest = (
@@ -160,6 +171,10 @@ def main(argv=None):
     p.add_argument("--num-workers", type=int)
     p.add_argument("--save-interval", type=int)
     p.add_argument("--log-interval", type=int)
+    p.add_argument("--state-contract", choices=(
+        STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24),
+        default=STATE_CONTRACT_LEGACY)
+    p.add_argument("--warm-start-model")
     a = p.parse_args(argv)
     root = activate_openpi()
     config = install_dataset_factory(make_config(
@@ -168,8 +183,17 @@ def main(argv=None):
         task=a.task, split_manifest=a.split_manifest, policy_hz=a.policy_hz,
         batch_size=a.batch_size, num_train_steps=a.num_train_steps,
         num_workers=a.num_workers, save_interval=a.save_interval,
-        log_interval=a.log_interval))
+        log_interval=a.log_interval, state_contract=a.state_contract,
+        warm_start_checkpoint=a.warm_start_model))
     protocol = _load_and_validate_protocol(config)
+    print(json.dumps({
+        "model_init": config.policy_metadata["model_init"],
+        "warm_start_checkpoint": config.policy_metadata["warm_start_checkpoint"],
+        "optimizer_restored": False,
+        "normalizer_restored": False,
+        "state_contract": config.policy_metadata["state_contract"],
+        "state_dim": config.policy_metadata["state_dim"],
+    }), flush=True)
     training_contract = _training_contract(a.profile, config)
     _validate_resume_contract(config, training_contract)
     _install_checkpoint_asset_saver(protocol, training_contract)

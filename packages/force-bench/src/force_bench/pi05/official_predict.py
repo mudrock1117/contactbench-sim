@@ -8,6 +8,9 @@ import numpy as np
 from .config import DEFAULT_DATA, DEFAULT_MODEL_ROOT, PROFILE_CHOICES
 from .dataset import ContactBenchPi05Dataset
 from .inference import load_policy
+from .progress_memory import (
+    STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
+)
 
 
 def main(argv=None):
@@ -21,14 +24,19 @@ def main(argv=None):
     p.add_argument("--split-manifest")
     p.add_argument("--policy-hz", type=int, choices=(12,24))
     p.add_argument("--split", choices=("train","validation"), default="train")
+    p.add_argument("--state-contract", choices=(
+        STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24),
+        default=STATE_CONTRACT_LEGACY)
     a = p.parse_args(argv)
     _, policy = load_policy(
         a.profile, a.checkpoint, device=a.device,
         data_path=a.data, model_root=a.model_root,
-        task=a.task, split_manifest=a.split_manifest, policy_hz=a.policy_hz)
+        task=a.task, split_manifest=a.split_manifest, policy_hz=a.policy_hz,
+        state_contract=a.state_contract)
     item = ContactBenchPi05Dataset(
         a.data, task=a.task, policy_hz=a.policy_hz,
-        split_manifest=a.split_manifest, split=a.split)[0]
+        split_manifest=a.split_manifest, split=a.split,
+        state_contract=a.state_contract)[0]
     result = policy.infer({
         "wrist_rgb": item["wrist_rgb"],
         "state": item["state"],
@@ -47,6 +55,8 @@ def main(argv=None):
         "mae": float(np.abs(actions - expert).mean()),
         "policy_hz": int(item["policy_hz"]), "physics_hz": 60,
         "task": a.task,
+        "state_contract": a.state_contract,
+        "state_dim": int(item["state"].shape[0]),
         "rgb_timestamp": float(item["rgb_timestamp"]),
         "rgb_age_s": float(item["rgb_age_s"]),
     }))

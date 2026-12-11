@@ -6,7 +6,12 @@ from pathlib import Path
 import numpy as np
 
 from .config import (ASSET_ID, ALLEN_KEY_ASSET_ID, ALLEN_KEY_ASSET_ID_12HZ,
+                     R3A1_PROGRESS24_ASSET_ID,
                      DEFAULT_DATA, DEFAULT_MODEL_ROOT, make_config)
+from .progress_memory import (
+    PROGRESS_MEMORY_VERSION, STATE_CONTRACT_LEGACY,
+    STATE_CONTRACT_PROGRESS24, state_dim_for_contract,
+)
 from .official import activate_openpi
 
 
@@ -18,7 +23,9 @@ def _validate_protocol_metadata(
     expected_task=None,
     expected_dataset_identity=None,
     expected_split_manifest_identity=None,
+    expected_state_contract=STATE_CONTRACT_LEGACY,
 ):
+    expected_state_contract = str(expected_state_contract)
     expected = {
         "asset_id": asset_id,
         "policy_hz": int(expected_policy_hz),
@@ -31,6 +38,13 @@ def _validate_protocol_metadata(
         "fit_split": "train",
         "seed35_read": False,
     }
+    if (expected_state_contract != STATE_CONTRACT_LEGACY
+            or "state_contract" in protocol or "state_dim" in protocol):
+        expected["state_dim"] = state_dim_for_contract(expected_state_contract)
+        expected["state_contract"] = expected_state_contract
+    if expected_state_contract == STATE_CONTRACT_PROGRESS24:
+        expected["progress_memory_version"] = PROGRESS_MEMORY_VERSION
+        expected["progress_memory_hz"] = 60
     if expected_task is not None:
         expected["task"] = str(expected_task)
     missing = sorted(set(expected) - set(protocol))
@@ -82,6 +96,7 @@ def _validate_stats(
     expected_task=None,
     expected_dataset_identity=None,
     expected_split_manifest_identity=None,
+    expected_state_contract=STATE_CONTRACT_LEGACY,
 ):
     activate_openpi()
     from openpi.shared import normalize
@@ -100,8 +115,12 @@ def _validate_stats(
                 expected_task=expected_task,
                 expected_dataset_identity=expected_dataset_identity,
                 expected_split_manifest_identity=expected_split_manifest_identity,
+                expected_state_contract=expected_state_contract,
             )
-    expected = {"state": 10, "actions": 10}
+    expected = {
+        "state": state_dim_for_contract(expected_state_contract),
+        "actions": 10,
+    }
     for key, width in expected.items():
         if key not in stats:
             raise ValueError(f"checkpoint normalization is missing {key}")
@@ -116,23 +135,28 @@ def _validate_stats(
 
 def load_policy(config_profile, checkpoint, *, device=None,
                 data_path=DEFAULT_DATA, model_root=DEFAULT_MODEL_ROOT,
-                task="retrieve_card_from_deck", split_manifest=None, policy_hz=None):
+                task="retrieve_card_from_deck", split_manifest=None, policy_hz=None,
+                state_contract=STATE_CONTRACT_LEGACY):
     activate_openpi()
     from openpi.policies import policy_config
     profile = str(config_profile)
     config = make_config(
         profile, exp_name="inference", data_path=data_path,
         model_root=model_root, task=task, split_manifest=split_manifest,
-        policy_hz=policy_hz)
+        policy_hz=policy_hz, state_contract=state_contract)
     resolved_hz = int(config.policy_metadata["policy_hz"])
-    asset_id = ((ALLEN_KEY_ASSET_ID if resolved_hz == 24 else ALLEN_KEY_ASSET_ID_12HZ)
+    asset_id = ((R3A1_PROGRESS24_ASSET_ID
+                 if state_contract == STATE_CONTRACT_PROGRESS24
+                 else ALLEN_KEY_ASSET_ID if resolved_hz == 24
+                 else ALLEN_KEY_ASSET_ID_12HZ)
                 if task.startswith("tighten_screw") else ASSET_ID)
     dataset_identity = str(Path(data_path).resolve())
     manifest_identity = (
         None if split_manifest is None else str(Path(split_manifest).resolve()))
     stats = _validate_stats(
         checkpoint, asset_id, resolved_hz, task,
-        dataset_identity, manifest_identity)
+        dataset_identity, manifest_identity,
+        expected_state_contract=state_contract)
     policy = policy_config.create_trained_policy(
         config, checkpoint,
         default_prompt=config.data.prompt,

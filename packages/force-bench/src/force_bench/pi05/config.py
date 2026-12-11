@@ -3,10 +3,15 @@ from __future__ import annotations
 
 import dataclasses
 from pathlib import Path
+import numpy as np
 
 from .dataset import (
     ContactBenchInputs, ContactBenchOutputs, ContactBenchPi05Dataset,
     PROMPT, TASK_SPECS, ACTION_REPRESENTATION, ACTION_HORIZON, MODEL_ACTION_DIM)
+from .progress_memory import (
+    PROGRESS_MEMORY_VERSION, STATE_CONTRACT_LEGACY,
+    STATE_CONTRACT_PROGRESS24, state_dim_for_contract,
+)
 from .official import activate_openpi
 
 DEFAULT_MODEL_ROOT = Path("/home/zdh/contactbench_models/pi05")
@@ -14,6 +19,7 @@ DEFAULT_DATA = Path("outputs/datasets/card_multimodal_a4")
 ASSET_ID = "contactbench_card"
 ALLEN_KEY_ASSET_ID = "contactbench_allen_key_24hz"
 ALLEN_KEY_ASSET_ID_12HZ = "contactbench_allen_key"
+R3A1_PROGRESS24_ASSET_ID = "contactbench_allen_key_r3a1_progress24_24hz"
 PROFILE_CHOICES = ("smoke", "smoke_no_ema", "smoke_lora", "paper", "paper_lora")
 SMOKE_PROFILES = frozenset(("smoke", "smoke_no_ema", "smoke_lora"))
 LORA_PROFILES = frozenset(("smoke_lora", "paper_lora"))
@@ -29,6 +35,49 @@ from openpi.training import weight_loaders
 
 
 @dataclasses.dataclass(frozen=True)
+class StrictPi05TokenizePrompt(transforms.DataTransformFn):
+    """Fail before pinned OpenPI can silently truncate a state prompt."""
+
+    wrapped: transforms.TokenizePrompt
+    max_token_len: int
+
+    def __call__(self, data):
+        prompt = data.get("prompt")
+        state = data.get("state")
+        if prompt is None or state is None:
+            return self.wrapped(data)
+        if not isinstance(prompt, str):
+            prompt = prompt.item()
+        cleaned = prompt.strip().replace("_", " ").replace("\n", " ")
+        discretized = np.digitize(
+            np.asarray(state), bins=np.linspace(-1, 1, 256 + 1)[:-1]) - 1
+        full_prompt = (
+            f"Task: {cleaned}, State: "
+            + " ".join(map(str, discretized))
+            + ";\nAction: "
+        )
+        tokenizer = self.wrapped.tokenizer
+        tokens = tokenizer._tokenizer.encode(full_prompt, add_bos=True)
+        if len(tokens) > int(self.max_token_len):
+            raise ValueError(
+                f"pi0.5 prompt requires {len(tokens)} tokens, exceeding "
+                f"max_token_len={self.max_token_len}; refusing truncation")
+        return self.wrapped(data)
+
+
+def _strict_model_transforms(model_config, prompt):
+    group = openpi_config.ModelTransformFactory(
+        default_prompt=prompt)(model_config)
+    inputs = tuple(
+        StrictPi05TokenizePrompt(item, model_config.max_token_len)
+        if isinstance(item, transforms.TokenizePrompt) and item.discrete_state_input
+        else item
+        for item in group.inputs
+    )
+    return dataclasses.replace(group, inputs=inputs)
+
+
+@dataclasses.dataclass(frozen=True)
 class ContactBenchDataFactory:
     data_path: str
     assets_dir: str
@@ -37,6 +86,7 @@ class ContactBenchDataFactory:
     asset_id: str = ASSET_ID
     split_manifest: str | None = None
     policy_hz: int = 24
+    state_contract: str = STATE_CONTRACT_LEGACY
 
     def create(self, assets_dirs, model_config):
         stats = None
@@ -52,8 +102,8 @@ class ContactBenchDataFactory:
             data_transforms=transforms.Group(
                 inputs=[ContactBenchInputs(model_config.model_type)],
                 outputs=[ContactBenchOutputs()]),
-            model_transforms=openpi_config.ModelTransformFactory(
-                default_prompt=self.prompt)(model_config),
+            model_transforms=_strict_model_transforms(
+                model_config, self.prompt),
             use_quantile_norm=True,
             action_sequence_keys=("actions",),
             prompt_from_task=False)
@@ -63,7 +113,15 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
                 model_root=DEFAULT_MODEL_ROOT, resume=False, overwrite=False,
                 task="retrieve_card_from_deck", split_manifest=None,
                 policy_hz=None, batch_size=None, num_train_steps=None,
-                num_workers=None, save_interval=None, log_interval=None):
+                num_workers=None, save_interval=None, log_interval=None,
+                state_contract=STATE_CONTRACT_LEGACY,
+                warm_start_checkpoint=None):
+    state_contract = str(state_contract)
+    state_dim = state_dim_for_contract(state_contract)
+    if state_contract == STATE_CONTRACT_PROGRESS24 and task != "tighten_screw_with_allen_key_from_table":
+        raise ValueError("R3-A1 progress state contract is Allen Key only")
+    if warm_start_checkpoint is not None and resume:
+        raise ValueError("warm start is a new experiment and cannot use --resume")
     if profile not in PROFILE_CHOICES:
         raise ValueError(f"profile must be one of {PROFILE_CHOICES}")
     if task not in TASK_SPECS:
@@ -122,14 +180,17 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
         exp_name=str(exp_name),
         model=model_config,
         weight_loader=weight_loaders.CheckpointWeightLoader(
-            str(root / "pretrained" / "pi05_base" / "params")),
+            str(Path(warm_start_checkpoint) / "params") if warm_start_checkpoint is not None
+            else str(root / "pretrained" / "pi05_base" / "params")),
         data=ContactBenchDataFactory(
             data_path=str(data_path), assets_dir=str(root / "assets"),
             prompt=task_spec["prompt"], task=task,
-            asset_id=((ALLEN_KEY_ASSET_ID if policy_hz == 24 else ALLEN_KEY_ASSET_ID_12HZ)
+            asset_id=((R3A1_PROGRESS24_ASSET_ID if state_contract == STATE_CONTRACT_PROGRESS24
+                       else ALLEN_KEY_ASSET_ID if policy_hz == 24
+                       else ALLEN_KEY_ASSET_ID_12HZ)
                       if task.startswith("tighten_screw") else ASSET_ID),
             split_manifest=(None if split_manifest is None else str(split_manifest)),
-            policy_hz=policy_hz),
+            policy_hz=policy_hz, state_contract=state_contract),
         assets_base_dir=str(root / "assets"),
         checkpoint_base_dir=str(root / "checkpoints"),
         seed=0,
@@ -170,6 +231,18 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
             "openpi_commit": "15a9616a00943ada6c20a0f158e3adb39df2ccac",
             "physical_action_dim": 10,
             "model_action_dim": 32,
+            "state_dim": state_dim,
+            "state_contract": state_contract,
+            "progress_memory_version": (
+                PROGRESS_MEMORY_VERSION
+                if state_contract == STATE_CONTRACT_PROGRESS24 else None),
+            "progress_memory_hz": (
+                60 if state_contract == STATE_CONTRACT_PROGRESS24 else None),
+            "model_init": "warm_start" if warm_start_checkpoint is not None else "pretrained_base",
+            "warm_start_checkpoint": (
+                None if warm_start_checkpoint is None else str(warm_start_checkpoint)),
+            "optimizer_restored": False,
+            "normalizer_restored": False,
         })
 
 
@@ -185,7 +258,8 @@ def install_dataset_factory(config):
         return ContactBenchPi05Dataset(
             data_path, prompt=prompt, task=config.data.task,
             policy_hz=config.data.policy_hz,
-            split_manifest=config.data.split_manifest, split="train")
+            split_manifest=config.data.split_manifest, split="train",
+            state_contract=config.data.state_contract)
 
     data_loader.create_torch_dataset = create_torch_dataset
     return config
