@@ -107,10 +107,33 @@ def summarize_h32_intent(anchor, targets, gripper_widths, actual_width, *,
 
 
 def _causal_indices(source, query):
+    """Return causal physics indices plus explicit startup-fallback provenance."""
+    source = np.asarray(source, dtype=np.float64)
+    query = np.asarray(query, dtype=np.float64)
+    if (source.ndim != 1 or query.ndim != 1 or len(source) < 2
+            or not np.isfinite(source).all() or not np.isfinite(query).all()
+            or np.any(np.diff(source) <= 0)):
+        raise ValueError(
+            "physics/query timestamps must be finite 1D arrays with "
+            "strictly increasing physics history")
     indices = np.searchsorted(source, query, side="right") - 1
-    if np.any(indices < 0):
-        raise ValueError("replan precedes available physical history")
-    return indices.astype(np.int64)
+    modes = np.full(len(query), "causal_previous", dtype="<U23")
+    missing = np.flatnonzero(indices < 0)
+    if len(missing):
+        cadence = float(np.median(np.diff(source)))
+        tolerance = max(1.0e-12, abs(cadence) * 1.0e-9)
+        startup_gap = float(source[0] - query[0]) if len(query) else np.inf
+        valid_startup = (
+            len(missing) == 1
+            and int(missing[0]) == 0
+            and startup_gap >= 0.0
+            and startup_gap <= cadence + tolerance)
+        if not valid_startup:
+            raise ValueError("replan precedes available physical history")
+        indices[0] = 0
+        modes[0] = "startup_first_available"
+    offsets = source[indices] - query
+    return indices.astype(np.int64), modes, offsets
 
 
 def _rollout_replans(root):
@@ -131,7 +154,8 @@ def _rollout_replans(root):
         (required_replans - set(replans)) | (required_physics - set(physics)))
     if missing:
         raise ValueError(f"rollout diagnostic arrays are incomplete: {missing}")
-    indices = _causal_indices(physics["timestamp"], replans["timestamp"])
+    indices, alignment_modes, time_offsets = _causal_indices(
+        physics["timestamp"], replans["timestamp"])
     relative = np.asarray([
         np.linalg.inv(physics["tcp_world"][index])
         @ physics["allen_key_world"][index]
@@ -152,6 +176,10 @@ def _rollout_replans(root):
             "replan_index": int(replan_index),
             "timestamp_s": float(replans["timestamp"][position]),
             "physics_index": int(indices[position]),
+            "physics_alignment_mode": str(alignment_modes[position]),
+            "physics_timestamp":
+                float(physics["timestamp"][indices[position]]),
+            "physics_time_offset_s": float(time_offsets[position]),
             "actual_tcp_anchor_world": replans["anchor_world"][position],
             "actual_gripper_width_m":
                 float(replans["gripper_width_m"][position]),
@@ -352,8 +380,9 @@ def build_alignment(root, expert_specifications):
         None if failure_replan is None else by_index.get(failure_replan))
     onset = [
         row["replan_index"] for row in replans
-        if (row["intent"]["first_significant_gripper_open_index"] is not None
-            or row["intent"]["sustained_retreat_like_displacement"])
+        if row["physics_alignment_mode"] == "causal_previous"
+        and (row["intent"]["first_significant_gripper_open_index"] is not None
+             or row["intent"]["sustained_retreat_like_displacement"])
     ]
     onset_index = None if not onset else int(onset[0])
     sustained_onset = None
@@ -372,6 +401,9 @@ def build_alignment(root, expert_specifications):
     aligned_replans = [{
         "replan_index": row["replan_index"],
         "timestamp_s": row["timestamp_s"],
+        "physics_alignment_mode": row["physics_alignment_mode"],
+        "physics_timestamp": row["physics_timestamp"],
+        "physics_time_offset_s": row["physics_time_offset_s"],
         "actual_tcp_anchor_world": row["actual_tcp_anchor_world"],
         "actual_gripper_width_m": row["actual_gripper_width_m"],
         "screw_angle_rad": row["screw_angle_rad"],
@@ -396,6 +428,11 @@ def build_alignment(root, expert_specifications):
         "failure_replan_index": failure_replan,
         "failure_physical_state": None if failure_state is None else {
             "timestamp_s": failure_state["timestamp_s"],
+            "physics_alignment_mode":
+                failure_state["physics_alignment_mode"],
+            "physics_timestamp": failure_state["physics_timestamp"],
+            "physics_time_offset_s":
+                failure_state["physics_time_offset_s"],
             "screw_angle_rad": failure_state["screw_angle_rad"],
             "screw_head_rise_m": failure_state["screw_head_rise_m"],
             "actual_gripper_width_m":

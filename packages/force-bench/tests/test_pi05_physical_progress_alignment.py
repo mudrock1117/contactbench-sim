@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from force_bench.pi05.physical_progress_alignment import (
+    _causal_indices,
     _load_expert_numeric,
     build_alignment,
     match_physical_progress,
@@ -18,6 +19,35 @@ def _targets(z_values):
     targets = np.repeat(np.eye(4)[None], 32, axis=0)
     targets[:, 2, 3] = np.asarray(z_values)
     return targets
+
+
+def test_startup_fallback_is_limited_to_first_replan_and_one_cadence():
+    physics = np.arange(1, 61, dtype=np.float64) / 60.0
+    replans = np.asarray([0.0, 1 / 3, 2 / 3])
+    indices, modes, offsets = _causal_indices(physics, replans)
+    assert indices.tolist() == [0, 19, 39]
+    assert modes.tolist() == [
+        "startup_first_available", "causal_previous", "causal_previous"]
+    np.testing.assert_allclose(offsets, [1 / 60, 0.0, 0.0], atol=1e-12)
+
+
+def test_causal_alignment_never_uses_nearest_future_sample():
+    physics = np.arange(1, 61, dtype=np.float64) / 60.0
+    query = np.asarray([0.341])
+    indices, modes, offsets = _causal_indices(physics, query)
+    assert physics[indices[0]] <= query[0]
+    assert physics[indices[0] + 1] > query[0]
+    assert modes.tolist() == ["causal_previous"]
+    assert offsets[0] <= 0.0
+
+
+def test_noninitial_missing_history_and_large_startup_gap_fail():
+    physics = np.arange(1, 61, dtype=np.float64) / 60.0
+    with pytest.raises(ValueError, match="precedes"):
+        _causal_indices(physics, np.asarray([1 / 60, 0.0]))
+    late_physics = 1.0 + np.arange(60, dtype=np.float64) / 60.0
+    with pytest.raises(ValueError, match="precedes"):
+        _causal_indices(late_physics, np.asarray([0.0, 1.1]))
 
 
 def test_h32_motion_and_gripper_intent_summary():
@@ -168,7 +198,7 @@ def test_alignment_outputs_are_strict_json_and_pickle_free(tmp_path):
     tool[:, 0, 3] = 0.01
     np.savez_compressed(
         rollout / "physics_steps.npz",
-        timestamp=np.asarray([0.0, 1 / 60]),
+        timestamp=np.asarray([1 / 60, 2 / 60]),
         screw_angle_rad=np.asarray([1.0, 1.01]),
         screw_head_rise_m=np.asarray([0.001, 0.001]),
         tcp_world=poses,
@@ -196,6 +226,11 @@ def test_alignment_outputs_are_strict_json_and_pickle_free(tmp_path):
         (rollout / "physical_progress_alignment.json").read_text())
     assert loaded["failure_replan_index"] == 0
     assert loaded["matching_uses_raw_timestamp"] is False
+    first = loaded["replan_intent_alignment"][0]
+    assert first["physics_alignment_mode"] == "startup_first_available"
+    assert first["physics_timestamp"] == pytest.approx(1 / 60)
+    assert first["physics_time_offset_s"] == pytest.approx(1 / 60)
+    assert loaded["transition_intent"]["first_onset_replan"] is None
     assert loaded["failure_physical_state"]["expert_progress_match"][
         "reference_schema"] == "canonical_physics_steps"
     assert (rollout / "physical_progress_summary.txt").is_file()
