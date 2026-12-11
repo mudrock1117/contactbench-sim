@@ -106,8 +106,14 @@ class ClosedLoopPolicyEnv:
         self._absolute_next = 0
         self._tactile_next = 0
         self._tactile_latest = None
+        # Optional post-physics observers are diagnostic side channels. They
+        # are empty by default and never contribute to observations or control.
+        self._physics_frame_observers = []
 
     def reset(self):
+        # Observers may hold buffers sized for the previous scene topology.
+        # A caller explicitly reattaches them after each reset.
+        self._physics_frame_observers = []
         old_runtime = getattr(self, "task_physics", None)
         if old_runtime is not None:
             old_runtime.restore()
@@ -286,6 +292,14 @@ class ClosedLoopPolicyEnv:
         raise TimeoutError(
             f"sensors were not ready after {int(max_physics_frames)} physics frames")
 
+    def add_physics_frame_observer(self, observer):
+        """Attach a read-only callback invoked after each completed physics frame."""
+        if self.rig is None:
+            raise RuntimeError("reset must be called before attaching a physics observer")
+        if not callable(observer):
+            raise TypeError("physics frame observer must be callable")
+        self._physics_frame_observers.append(observer)
+
     def _physics_frame(self):
         frame_dt = 1.0 / float(self.rig.fps)
         sim_dt = frame_dt / self.rig.substeps
@@ -317,6 +331,8 @@ class ClosedLoopPolicyEnv:
             self.rig.last_forces.update(gel_forces)
         if self.task_physics is not None:
             self.task_physics.after_physics_frame(self.t)
+        for observer in tuple(self._physics_frame_observers):
+            observer(self.rig.s0, self.t)
 
     def physical_state(self):
         """Privileged evaluator state; deliberately excluded from observe()."""

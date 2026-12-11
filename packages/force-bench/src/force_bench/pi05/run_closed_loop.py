@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 import socket
 import time
 import numpy as np
 
+from force_bench.data.full_state import FullStateRecorder
 from force_bench.data.timebase import PolicyTimeConfig
 from force_bench.dp.transport import receive_arrays, send_arrays
 from force_bench.policy.env import ClosedLoopPolicyEnv, PolicyEnvConfig
@@ -96,9 +98,16 @@ def main(argv=None):
     p.add_argument("--diagnostics", action="store_true")
     p.add_argument("--save-wrist-rgb", action="store_true")
     p.add_argument("--save-video", action="store_true")
+    p.add_argument(
+        "--record-full-state", action="store_true",
+        help=("record exact per-physics-frame t/body_q/body_qd to "
+              "rollout_states.npz for offline third-person rendering"))
     a = p.parse_args(argv)
-    if (a.output is not None or a.save_wrist_rgb or a.save_video) and not a.diagnostics:
-        p.error("--output/--save-wrist-rgb/--save-video require --diagnostics")
+    if (a.output is not None or a.save_wrist_rgb or a.save_video
+            or a.record_full_state) and not a.diagnostics:
+        p.error(
+            "--output/--save-wrist-rgb/--save-video/--record-full-state "
+            "require --diagnostics")
     if a.diagnostics and a.output is None:
         p.error("--diagnostics requires --output")
     if not 1 <= a.execution_horizon <= 32:
@@ -134,12 +143,23 @@ def main(argv=None):
         "strict_qa_requested": bool(a.strict_qa),
     }
     failure = None
+    full_state_recorder = None
+    full_state_path = (
+        Path(a.output) / "rollout_states.npz"
+        if a.record_full_state else None)
     last_outcome = {
         "last_action_error": None, "termination_source": None,
         "terminated": False, "truncated": False,
     }
     try:
         observation = env.reset()
+        if full_state_path is not None:
+            full_state_recorder = FullStateRecorder(
+                env.rig.model, full_state_path)
+            # Preserve the real initialized state even if the first action
+            # fails before advancing physics.
+            full_state_recorder.capture(env.rig.s0, env.t)
+            env.add_physics_frame_observer(full_state_recorder.capture)
         while not env.done and executed < max_steps:
             anchor = env.tcp_adapter.actual_tcp_transform().copy()
             width = float(observation["robot_joint_position"][7:9].sum())
@@ -201,6 +221,8 @@ def main(argv=None):
             "replans": replans, "policy_hz": policy_hz,
             "physics_hz": 60, "time_limit_s": a.time_limit_s,
             "task": a.scene, "strict_qa_requested": bool(a.strict_qa),
+            "rollout_states": (
+                str(full_state_path) if full_state_path is not None else None),
             **last_outcome,
             "evaluation": env.evaluate(),
         }
@@ -218,8 +240,12 @@ def main(argv=None):
                     runtime=getattr(env, "task_physics", None),
                     summary=final_summary, error=failure)
         finally:
-            conn.close()
-            env.close()
+            try:
+                if full_state_recorder is not None:
+                    full_state_recorder.save()
+            finally:
+                conn.close()
+                env.close()
     return 0
 
 
