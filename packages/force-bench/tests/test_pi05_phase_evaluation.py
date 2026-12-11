@@ -194,6 +194,40 @@ def test_each_horizon_uses_exact_real_action_count(horizon):
     assert values["predicted_missed_release_count"] == 0
 
 
+def test_multiple_real_records_aggregate_h8_h16_h32_with_execution_h8():
+    first = _record()
+    second = _record()
+    second["dataset_index"] = 2
+    second["policy_tick"] = 2
+    evaluation = {
+        "records": [first, second],
+        "rng_method": "jax.random.key",
+        "elapsed_s": 1.0,
+    }
+    metrics = build_phase_metrics(
+        evaluation,
+        metadata={
+            "checkpoint": "/checkpoint/39999",
+            "split": "validation",
+            "sampling_protocol": "causal_v2_tolerant",
+            "prediction_horizon": 32,
+            "execution_horizon": 8,
+        },
+        release_width_m=0.02916,
+    )
+    horizons = metrics["phases"]["final_3s_static"]["horizons"]
+    assert horizons["8"]["action_slot_count"] == 16
+    assert horizons["16"]["action_slot_count"] == 32
+    assert horizons["32"]["action_slot_count"] == 64
+
+
+def test_incomplete_phase_record_action_chunk_still_fails_fast():
+    record = _record()
+    record["expert_actions"] = record["expert_actions"][:16]
+    with pytest.raises(ValueError, match=r"complete \[32,10\]"):
+        _phase_horizon_metrics([record], 8, 0.02916)
+
+
 def test_official_full_chunk_error_contract_remains_32_steps():
     from force_bench.pi05.official_evaluate import action_errors
 
