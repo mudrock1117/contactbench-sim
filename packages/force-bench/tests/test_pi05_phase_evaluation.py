@@ -73,7 +73,9 @@ def _record(name="final_3s_static"):
         "dataset_index": 1,
         "policy_tick": 1,
         "timestamp": 71.0,
+        "rgb_timestamp": 71.0,
         "episode_id": "seed34",
+        "seed": 34,
         "source_indices": np.arange(32),
         "expert_actions": expert,
         "predicted_actions": predicted,
@@ -168,6 +170,11 @@ def test_phase_outputs_preserve_indices_actions_anchors_and_world_targets(tmp_pa
     save_phase_outputs(tmp_path, evaluation, metrics)
     with np.load(tmp_path / "phase_windows.npz", allow_pickle=False) as data:
         assert data["dataset_index"].tolist() == [1]
+        np.testing.assert_array_equal(
+            data["rgb_timestamp"],
+            np.asarray([record["rgb_timestamp"]], dtype=np.float64),
+        )
+        assert data["seed"].tolist() == [34]
         assert data["expert_actions"].shape == (1, 32, 10)
         assert data["predicted_actions"].shape == (1, 32, 10)
         assert data["anchor_world"].shape == (1, 4, 4)
