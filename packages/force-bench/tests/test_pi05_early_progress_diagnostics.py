@@ -4,6 +4,7 @@ import json
 import numpy as np
 
 from force_bench.pi05.early_progress_diagnostics import (
+    _is_seed35_reference,
     _progress_conditioned_geometry,
     build_early_progress_report,
     progress_from_expert_endpoints,
@@ -126,6 +127,19 @@ def test_progress_candidates_do_not_use_timestamp_and_keep_duplicates():
         expert_key - expert_tcp)[0]
     assert result["candidate_count"] == 2
     assert result["timestamp_used_for_matching"] is False
+
+
+def test_seed35_reference_check_uses_exact_path_components(tmp_path):
+    assert _is_seed35_reference(
+        tmp_path / "data" / "seed_35" / "episode" / "expert_log.npz")
+    assert _is_seed35_reference(
+        tmp_path / "data" / "seed35" / "episode" / "expert_log.npz")
+    assert not _is_seed35_reference(
+        tmp_path / "test_seed35_is_rejected_before0" / "expert_log.npz")
+    assert not _is_seed35_reference(
+        tmp_path / "backup_seed35_notes" / "expert_log.npz")
+    assert not _is_seed35_reference(
+        tmp_path / "some_seed35_string" / "expert_log.npz")
 
 
 def test_seed35_is_rejected_before_read_and_json_is_strict(tmp_path):

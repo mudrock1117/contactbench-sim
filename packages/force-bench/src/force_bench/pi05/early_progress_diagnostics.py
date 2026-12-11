@@ -21,6 +21,12 @@ ESTABLISHED_PROGRESS_THRESHOLD = 0.2
 EARLY_WINDOWS_S = (1.0, 2.0, 3.0, 5.0, 8.0, 10.0)
 
 
+def _is_seed35_reference(path):
+    return any(
+        part.lower() in {"seed35", "seed_35"}
+        for part in Path(path).parts)
+
+
 def _json(value):
     if isinstance(value, np.ndarray):
         return value.tolist()
@@ -247,8 +253,7 @@ def _engagement_report(physics):
 def build_early_progress_report(rollout, expert_reference):
     rollout = Path(rollout)
     expert_path = Path(expert_reference)
-    lowered = str(expert_path).lower()
-    if "seed35" in lowered or "seed_35" in lowered:
+    if _is_seed35_reference(expert_path):
         raise ValueError("Seed35 is sealed and cannot be used")
     expert = _load_expert_numeric(expert_path)
     if expert["schema"] != "legacy_allen_key_expert_log":
