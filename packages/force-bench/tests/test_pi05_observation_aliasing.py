@@ -6,8 +6,12 @@ import numpy as np
 import pytest
 
 from force_bench.pi05.audit_observation_aliasing import (
+    _candidate_pairs,
+    _expert_labels_at,
     _selected_indices,
     _validate_split,
+    cycle_indices_from_phases,
+    load_expert_report_labels,
     audit_observation_aliasing,
     extract_windows,
     observation_feature,
@@ -83,7 +87,9 @@ def test_extract_uses_dataset_samples_and_metadata():
         ("getitem", 0), ("metadata", 0),
         ("getitem", 1), ("metadata", 1)]
     assert rows[0]["actions"].shape == (32, 10)
-    assert rows[1]["labels"] == {"phase": 7, "screw_angle_rad": -2.0}
+    assert rows[1]["labels"]["phase_id"] == 7
+    assert rows[1]["labels"]["screw_angle_rad"] == -2.0
+    assert rows[1]["labels"]["cycle_index"] is None
 
 
 def test_privileged_labels_do_not_enter_observation_feature():
@@ -139,3 +145,116 @@ def test_sealed_test_split_is_rejected():
     assert _validate_split("validation") == "validation"
     with pytest.raises(ValueError, match="sealed test split"):
         _validate_split("test")
+
+
+def test_expert_log_timestamp_alignment_and_progress(tmp_path):
+    episode_path = tmp_path / "seed_34"
+    artifact = (
+        episode_path / "artifacts" / "appendix_tasks"
+        / "tighten_screw_with_allen_key_from_table")
+    artifact.mkdir(parents=True)
+    np.savez_compressed(
+        artifact / "expert_log.npz",
+        t=np.asarray([0.0, 1.0, 2.0]),
+        q=np.asarray([-10.0, -9.0, -8.0]),
+        ph=np.asarray([0, 1, 2], dtype=np.int64),
+        phases=np.asarray(["hold", "align", "turn"], dtype=object),
+        t_starts=np.asarray([0.0, 1.0, 2.0], dtype=object))
+    episode = SimpleNamespace(
+        path=episode_path, metadata={"seed": 34}, arrays={})
+    reference = load_expert_report_labels(episode)
+    labels = _expert_labels_at(reference, 1.4)
+    assert labels["phase"] == "align"
+    assert labels["phase_id"] == 1
+    assert labels["cycle_index"] == 0
+    assert labels["screw_angle_rad"] == -9.0
+    assert labels["screw_progress_rad"] == 1.0
+    assert labels["expert_timestamp_s"] == 1.0
+
+
+def test_cycle_indexing_is_deterministic():
+    names = [
+        "hold", "align", "insert", "turn", "unwind", "liftout", "back",
+        "reinsert"]
+    ids = np.asarray([0, 1, 2, 3, 4, 5, 6, 1, 7, 3, 4, 5, 6])
+    first = cycle_indices_from_phases(ids, names)
+    second = cycle_indices_from_phases(ids, names)
+    np.testing.assert_array_equal(first, second)
+    np.testing.assert_array_equal(first[1:7], np.zeros(6, dtype=np.int64))
+    np.testing.assert_array_equal(first[7:], np.ones(6, dtype=np.int64))
+
+
+def _candidate_row(timestamp, cycle, *, phase="turn", action_offset=0.0):
+    visual = np.zeros(300, dtype=np.float32)
+    visual[0] = 1.0
+    actions = np.zeros((32, 10), dtype=np.float32)
+    actions[:, 0] = action_offset
+    actions[:, 9] = 0.01 if action_offset == 0.0 else 0.04
+    return {
+        "dataset_index": int(round(timestamp * 10)),
+        "episode_id": "episode_a",
+        "timestamp_s": float(timestamp),
+        "rgb_timestamp_s": float(timestamp),
+        "visual": visual,
+        "state": np.zeros(10, dtype=np.float32),
+        "actions": actions,
+        "labels": {
+            "phase": phase, "phase_id": 4, "cycle_index": cycle,
+            "screw_angle_rad": -10.0 + timestamp,
+            "screw_progress_rad": timestamp,
+            "expert_timestamp_s": timestamp,
+        },
+    }
+
+
+def test_long_horizon_search_filters_before_neighbor_selection():
+    # Eight locally identical observations would fill the legacy 8-NN set.
+    rows = [_candidate_row(index / 10.0, 0) for index in range(8)]
+    rows.append(_candidate_row(10.0, 1, action_offset=0.01))
+    pairs = _candidate_pairs(rows, min_pair_separation_s=5.0)
+    assert (0, 8) in pairs
+    assert all(
+        abs(rows[left]["timestamp_s"] - rows[right]["timestamp_s"]) >= 5.0
+        for left, right in pairs)
+
+
+def test_cross_cycle_alias_and_privileged_labels_do_not_change_distance():
+    a = _candidate_row(0.0, 0)
+    b = _candidate_row(6.0, 1, action_offset=0.01)
+    pairs, summary = rank_alias_pairs(
+        [a, b], top_k=20, min_pair_separation_s=5.0)
+    assert len(pairs) == 1
+    assert pairs[0]["visual_cosine_distance"] == pytest.approx(0.0)
+    assert pairs[0]["state_l2_distance"] == pytest.approx(0.0)
+    assert pairs[0]["cross_cycle"] is True
+    assert pairs[0]["same_phase"] is True
+    assert pairs[0]["time_separation_s"] == 6.0
+    assert summary["cross_cycle_pairs_examined"] == 1
+    assert summary["strongest_cross_cycle_alias_pair"] == pairs[0]
+
+    # Arbitrary privileged relabeling changes eligibility/reporting only.
+    b["labels"].update(
+        phase="liftout", cycle_index=99, screw_angle_rad=123.0,
+        screw_progress_rad=456.0)
+    relabeled, _ = rank_alias_pairs(
+        [a, b], top_k=20, min_pair_separation_s=5.0)
+    assert relabeled[0]["visual_cosine_distance"] == pytest.approx(
+        pairs[0]["visual_cosine_distance"])
+    assert relabeled[0]["state_l2_distance"] == pytest.approx(
+        pairs[0]["state_l2_distance"])
+
+
+def test_minimum_pair_separation_excludes_local_pair():
+    rows = [_candidate_row(0.0, 0), _candidate_row(1.0, 1)]
+    pairs, summary = rank_alias_pairs(
+        rows, min_pair_separation_s=5.0)
+    assert pairs == []
+    assert summary["candidate_pair_count"] == 0
+
+
+def test_seed35_expert_labels_rejected_before_file_read(tmp_path):
+    episode = SimpleNamespace(
+        path=tmp_path / "does_not_exist",
+        metadata={"seed": 35}, arrays={})
+    with pytest.raises(ValueError, match="Seed35 is sealed"):
+        load_expert_report_labels(episode)
