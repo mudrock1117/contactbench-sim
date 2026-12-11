@@ -184,38 +184,109 @@ def parse_expert_reference(value):
     expected = "validation" if seed == 34 else "train"
     if split != expected:
         raise ValueError(f"Seed{seed} must use declared {expected} split")
-    physics = path / "physics_steps.npz" if path.is_dir() else path
-    return {"seed": seed, "split": split, "path": physics}
+    if path.is_dir():
+        canonical = path / "physics_steps.npz"
+        legacy = (
+            path / "artifacts" / "appendix_tasks"
+            / "tighten_screw_with_allen_key_from_table" / "expert_log.npz")
+        path = canonical if canonical.is_file() else legacy
+    return {"seed": seed, "split": split, "path": path}
+
+
+def _load_expert_numeric(path):
+    """Load only numeric progress fields; legacy object metadata stays sealed."""
+    path = Path(path)
+    with np.load(path, allow_pickle=False) as data:
+        keys = set(data.files)
+        canonical = {
+            "timestamp", "screw_angle_rad", "screw_head_rise_m",
+            "tcp_world", "allen_key_world",
+        }
+        legacy = {
+            "t", "q", "z", "tcp_x", "tcp_y", "tcp_z",
+            "key_x", "key_y", "key_z", "ph",
+        }
+        if canonical <= keys:
+            timestamp = np.asarray(data["timestamp"], dtype=np.float64)
+            angle = np.asarray(data["screw_angle_rad"], dtype=np.float64)
+            rise = np.asarray(data["screw_head_rise_m"], dtype=np.float64)
+            tcp = np.asarray(data["tcp_world"], dtype=np.float64)
+            tool = np.asarray(data["allen_key_world"], dtype=np.float64)
+            if tcp.shape != tool.shape or tcp.shape != (len(timestamp), 4, 4):
+                raise ValueError(
+                    "canonical expert TCP/tool transforms must be [N,4,4]")
+            relative_translation = np.asarray([
+                (np.linalg.inv(tcp_pose) @ tool_pose)[:3, 3]
+                for tcp_pose, tool_pose in zip(tcp, tool)])
+            phase_index = np.full(len(timestamp), -1, dtype=np.int64)
+            schema = "canonical_physics_steps"
+            orientation_available = True
+        elif legacy <= keys:
+            timestamp = np.asarray(data["t"], dtype=np.float64)
+            angle = np.asarray(data["q"], dtype=np.float64)
+            rise = np.asarray(data["z"], dtype=np.float64)
+            tcp_translation = np.column_stack((
+                data["tcp_x"], data["tcp_y"], data["tcp_z"])).astype(
+                    np.float64, copy=False)
+            tool_translation = np.column_stack((
+                data["key_x"], data["key_y"], data["key_z"])).astype(
+                    np.float64, copy=False)
+            relative_translation = tool_translation - tcp_translation
+            phase_index = np.asarray(data["ph"], dtype=np.int64)
+            schema = "legacy_allen_key_expert_log"
+            orientation_available = False
+        else:
+            missing_canonical = sorted(canonical - keys)
+            missing_legacy = sorted(legacy - keys)
+            raise ValueError(
+                f"expert reference {path} matches neither supported schema; "
+                f"canonical missing {missing_canonical}; "
+                f"legacy missing {missing_legacy}")
+    lengths = {
+        len(timestamp), len(angle), len(rise),
+        len(relative_translation), len(phase_index),
+    }
+    if len(lengths) != 1:
+        raise ValueError("expert numeric progress fields have unequal lengths")
+    return {
+        "timestamp": timestamp,
+        "screw_angle_rad": angle,
+        "screw_head_rise_m": rise,
+        "tool_relative_to_tcp_translation": relative_translation,
+        "expert_phase_index": phase_index,
+        "expert_phase_name": None,
+        "schema": schema,
+        "tool_relative_orientation_available": orientation_available,
+        "legacy_object_metadata_loaded": False,
+    }
 
 
 def _expert_points(specifications):
     rows = []
     for specification in specifications:
-        data = _load_npz(specification["path"])
-        required = {
-            "timestamp", "screw_angle_rad", "screw_head_rise_m",
-            "tcp_world", "allen_key_world",
-        }
-        missing = sorted(required - set(data))
-        if missing:
-            raise ValueError(
-                f"expert reference {specification['path']} lacks {missing}")
-        relative = np.asarray([
-            np.linalg.inv(tcp) @ tool
-            for tcp, tool in zip(data["tcp_world"], data["allen_key_world"])])
+        data = _load_expert_numeric(specification["path"])
         for index, timestamp in enumerate(data["timestamp"]):
             values = np.r_[
                 data["screw_angle_rad"][index],
                 data["screw_head_rise_m"][index],
-                relative[index, :3, 3],
+                data["tool_relative_to_tcp_translation"][index],
             ]
             if np.isfinite(values).all():
                 rows.append({
                     "seed": specification["seed"],
                     "split": specification["split"],
                     "source": str(specification["path"]),
+                    "reference_schema": data["schema"],
                     "physics_index": index,
                     "timestamp_s": float(timestamp),
+                    "expert_phase_index": (
+                        None if int(data["expert_phase_index"][index]) < 0
+                        else int(data["expert_phase_index"][index])),
+                    "expert_phase_name": data["expert_phase_name"],
+                    "tool_relative_orientation_available":
+                        data["tool_relative_orientation_available"],
+                    "legacy_object_metadata_loaded":
+                        data["legacy_object_metadata_loaded"],
                     "values": values,
                 })
     if not rows:
@@ -254,8 +325,15 @@ def match_physical_progress(replans, expert_rows, *,
             "reference_seed": selected["seed"],
             "reference_split": selected["split"],
             "reference_source": selected["source"],
+            "reference_schema": selected["reference_schema"],
             "reference_physics_index": selected["physics_index"],
             "reference_timestamp_s": selected["timestamp_s"],
+            "expert_phase_index": selected["expert_phase_index"],
+            "expert_phase_name": selected["expert_phase_name"],
+            "tool_relative_orientation_available":
+                selected["tool_relative_orientation_available"],
+            "legacy_object_metadata_loaded":
+                selected["legacy_object_metadata_loaded"],
             "matched_by": [
                 "screw_angle_rad", "screw_head_rise_m",
                 "tool_relative_tcp_translation_m",

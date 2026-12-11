@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from force_bench.pi05.physical_progress_alignment import (
+    _load_expert_numeric,
     build_alignment,
     match_physical_progress,
     parse_expert_reference,
@@ -50,7 +51,11 @@ def _replan(index, values):
 def _expert(seed, split, timestamp, values):
     return {
         "seed": seed, "split": split, "source": f"seed{seed}.npz",
+        "reference_schema": "synthetic",
         "physics_index": 0, "timestamp_s": timestamp,
+        "expert_phase_index": -1, "expert_phase_name": None,
+        "tool_relative_orientation_available": False,
+        "legacy_object_metadata_loaded": False,
         "values": np.asarray(values, dtype=np.float64),
     }
 
@@ -80,6 +85,57 @@ def test_repeated_physical_progress_is_reported_ambiguous():
         [_replan(3, np.asarray(values))], expert)[0]
     assert match["ambiguous"] is True
     assert match["ambiguity_candidate_count"] == 2
+
+
+def test_legacy_expert_log_numeric_fields_map_without_object_metadata(
+        tmp_path):
+    path = tmp_path / "expert_log.npz"
+    np.savez_compressed(
+        path,
+        t=np.asarray([0.0, 1.0]),
+        q=np.asarray([-10.0, -9.0]),
+        z=np.asarray([0.004, 0.003]),
+        tcp_x=np.asarray([0.1, 0.2]),
+        tcp_y=np.asarray([0.0, 0.1]),
+        tcp_z=np.asarray([0.3, 0.4]),
+        key_x=np.asarray([0.11, 0.23]),
+        key_y=np.asarray([0.02, 0.14]),
+        key_z=np.asarray([0.35, 0.46]),
+        ph=np.asarray([2, 3], dtype=np.int64),
+        phases=np.asarray(["turn", "return"], dtype=object),
+        t_starts=np.asarray({"turn": 0.0}, dtype=object),
+    )
+    data = _load_expert_numeric(path)
+    assert data["schema"] == "legacy_allen_key_expert_log"
+    assert data["legacy_object_metadata_loaded"] is False
+    assert data["tool_relative_orientation_available"] is False
+    assert data["expert_phase_index"].tolist() == [2, 3]
+    assert data["expert_phase_name"] is None
+    np.testing.assert_allclose(
+        data["tool_relative_to_tcp_translation"],
+        [[0.01, 0.02, 0.05], [0.03, 0.04, 0.06]],
+        atol=1.0e-12,
+    )
+
+
+def test_canonical_expert_reference_remains_supported(tmp_path):
+    path = tmp_path / "physics_steps.npz"
+    tcp = np.repeat(np.eye(4)[None], 2, axis=0)
+    tool = tcp.copy()
+    tool[:, :3, 3] = [[0.01, 0.02, 0.03], [0.04, 0.05, 0.06]]
+    np.savez_compressed(
+        path,
+        timestamp=np.asarray([0.0, 1.0]),
+        screw_angle_rad=np.asarray([0.0, 1.0]),
+        screw_head_rise_m=np.asarray([0.004, 0.003]),
+        tcp_world=tcp,
+        allen_key_world=tool,
+    )
+    data = _load_expert_numeric(path)
+    assert data["schema"] == "canonical_physics_steps"
+    assert data["tool_relative_orientation_available"] is True
+    np.testing.assert_allclose(
+        data["tool_relative_to_tcp_translation"], tool[:, :3, 3])
 
 
 def test_seed35_and_split_mislabel_are_rejected(tmp_path):
@@ -140,6 +196,8 @@ def test_alignment_outputs_are_strict_json_and_pickle_free(tmp_path):
         (rollout / "physical_progress_alignment.json").read_text())
     assert loaded["failure_replan_index"] == 0
     assert loaded["matching_uses_raw_timestamp"] is False
+    assert loaded["failure_physical_state"]["expert_progress_match"][
+        "reference_schema"] == "canonical_physics_steps"
     assert (rollout / "physical_progress_summary.txt").is_file()
     with np.load(rollout / "replans.npz", allow_pickle=False) as data:
         assert data["predicted_actions_10d"].shape == (1, 32, 10)
