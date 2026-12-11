@@ -501,7 +501,6 @@ def main() -> None:
     com = np.asarray(tm.center_mass)
     PUSH_BACK = min(PUSH_BACK_MAX, depth * 0.5 - BLADE_HALF - 0.0018)
     start_y = EDGE_Y + depth * 0.5 + START_INSET
-    goal_y = EDGE_Y + depth * (0.5 - OVERHANG_FRAC)
     # the two stop rules, and the stroke obeys whichever binds first
     stop_geom = EDGE_Y + depth * (0.5 - OVERHANG_STOP)
     stop_com = EDGE_Y + COM_MARGIN - float(com[1])

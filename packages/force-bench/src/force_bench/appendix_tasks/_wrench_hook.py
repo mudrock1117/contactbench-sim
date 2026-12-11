@@ -125,9 +125,10 @@ from force_bench.appendix_tasks.common import (
 from force_bench.appendix_tasks import _hang_plate as HP
 from force_bench.appendix_tasks._hang_plate import (
     MM, Plate, HookPath, HangCfg, HangExpert, HANG_PHASES, DroopComp, JointTracker,
-    PairProbe, hang_frame, tcp_pose_for, smooth5, pierce, quat_of_R, R_of_q, unit,
+    PairProbe, hang_frame, tcp_pose_for, smooth5, pierce, quat_of_R, R_of_q,
     rest_drop, Z0)
 from force_bench.appendix_tasks.hang_wrench import handle_halfwidths, slerp
+from force_bench.appendix_tasks._hang_plate import unit as unit
 
 
 def _env(name, default):
@@ -1373,7 +1374,6 @@ def verdict(rig, mode, wg, h, ex, seat, log, paths):
     qa = rig.qa(paths)
     keys = [k for k in log[0] if k != "k"]
     L = {k: np.array([r[k] for r in log], float) for k in keys}
-    phase = np.array([r["k"] for r in log])
     t = L["t"]
     ts = ex.t_start
     weight = 9.81 * pl.mass
@@ -1428,7 +1428,6 @@ def verdict(rig, mode, wg, h, ex, seat, log, paths):
                 "passes through the hole); pinched at the balance point and carried back out "
                 "along the hook centre-line (bar -> bend -> stub -> past the tip); a "
                 "fingertip pinch only"}
-    tool_held = win(ts["hold"] + 0.2, ts["open"])
     bench_max = float(L["bench"][win(ts["unseat"], ts["open"])].max())
     crit["wrench_held_and_clear_of_the_block"] = {
         "pass": bool(both > 0.98 and bench_max < 0.05),

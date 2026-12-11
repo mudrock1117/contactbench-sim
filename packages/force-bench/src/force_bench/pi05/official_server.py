@@ -7,28 +7,34 @@ import socket
 import numpy as np
 
 from force_bench.dp.transport import receive_arrays, send_arrays
-from .config import DEFAULT_DATA, DEFAULT_MODEL_ROOT
-from .dataset import PROMPT
+from .config import DEFAULT_DATA, DEFAULT_MODEL_ROOT, PROFILE_CHOICES
+from .dataset import TASK_SPECS
 from .inference import load_policy
 
 
 def main(argv=None):
     p = argparse.ArgumentParser()
-    p.add_argument("--profile", choices=("smoke", "smoke_no_ema", "smoke_lora", "paper"), default="smoke")
+    p.add_argument("--profile", choices=PROFILE_CHOICES, default="smoke")
     p.add_argument("--checkpoint", required=True)
     p.add_argument("--data", default=str(DEFAULT_DATA))
     p.add_argument("--model-root", default=str(DEFAULT_MODEL_ROOT))
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8767)
     p.add_argument("--device", default=None)
+    p.add_argument("--task", choices=tuple(TASK_SPECS), default="retrieve_card_from_deck")
+    p.add_argument("--split-manifest")
+    p.add_argument("--policy-hz", type=int, choices=(12,24))
     a = p.parse_args(argv)
+    configured_hz = int(TASK_SPECS[a.task]["policy_hz"] if a.policy_hz is None else a.policy_hz)
     _, policy = load_policy(
         a.profile, a.checkpoint, device=a.device,
-        data_path=a.data, model_root=a.model_root)
+        data_path=a.data, model_root=a.model_root,
+        task=a.task, split_manifest=a.split_manifest, policy_hz=a.policy_hz)
     print(json.dumps({
         "event": "ready", "port": a.port,
         "implementation": "Physical-Intelligence/openpi@15a9616",
-        "action_shape": [32, 10], "policy_hz": 24,
+        "action_shape": [32, 10], "policy_hz": configured_hz,
+        "task": a.task, "prompt": TASK_SPECS[a.task]["prompt"],
     }), flush=True)
     with socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -45,6 +51,10 @@ def main(argv=None):
                     try:
                         wrist = np.asarray(request["rgb_wrist"], np.uint8)
                         state = np.asarray(request["state"], np.float32)
+                        request_hz = int(np.asarray(request["policy_hz"]).item())
+                        if request_hz != configured_hz:
+                            raise ValueError(
+                                f"policy_hz mismatch: server={configured_hz}, client={request_hz}")
                         if wrist.shape != (3, 240, 320):
                             raise ValueError(f"rgb_wrist has shape {wrist.shape}")
                         if state.shape != (10,):
@@ -52,7 +62,7 @@ def main(argv=None):
                         result = policy.infer({
                             "wrist_rgb": wrist.transpose(1, 2, 0),
                             "state": state,
-                            "prompt": PROMPT,
+                            "prompt": TASK_SPECS[a.task]["prompt"],
                         })
                         actions = np.asarray(result["actions"], np.float32)
                         if actions.shape != (32, 10) or not np.isfinite(actions).all():

@@ -4,24 +4,175 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import os
+import json
+from pathlib import Path
 
-from .config import DEFAULT_DATA, DEFAULT_MODEL_ROOT, install_dataset_factory, make_config
+from .config import (DEFAULT_DATA, DEFAULT_MODEL_ROOT, PROFILE_CHOICES,
+                     install_dataset_factory, make_config)
 from .official import activate_openpi
+from .compute_norm_stats import write_protocol_metadata
+from .inference import _validate_protocol_metadata
+
+
+def _training_contract(profile, config):
+    return {
+        "profile": str(profile),
+        "task": str(config.policy_metadata["task"]),
+        "asset_id": str(config.data.asset_id),
+        "policy_hz": int(config.policy_metadata["policy_hz"]),
+        "physics_hz": int(config.policy_metadata["physics_hz"]),
+        "prediction_horizon": int(config.policy_metadata["prediction_horizon"]),
+        "observation_horizon": int(config.policy_metadata["observation_horizon"]),
+        "action_representation": str(
+            config.policy_metadata["action_representation"]),
+        "sampling_protocol": str(
+            config.policy_metadata["sampling_protocol"]),
+        "dataset_identity": str(config.policy_metadata["dataset_identity"]),
+        "split_manifest_identity": config.policy_metadata[
+            "split_manifest_identity"],
+        "paligemma_variant": str(config.model.paligemma_variant),
+        "action_expert_variant": str(config.model.action_expert_variant),
+        "batch_size": int(config.batch_size),
+        "num_workers": int(config.num_workers),
+        "ema_decay": config.ema_decay,
+        "freeze_filter": repr(config.freeze_filter),
+    }
+
+
+def _load_and_validate_protocol(config):
+    asset_dir = Path(config.data.assets_dir) / config.data.asset_id
+    path = asset_dir / "contactbench_protocol.json"
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"normalization protocol metadata is required: {path}")
+    protocol = json.loads(path.read_text(encoding="utf-8"))
+    _validate_protocol_metadata(
+        protocol,
+        asset_id=config.data.asset_id,
+        expected_policy_hz=config.policy_metadata["policy_hz"],
+        expected_task=config.policy_metadata["task"],
+    )
+    expected_dataset = str(Path(config.data.data_path).resolve())
+    expected_manifest = (
+        None if config.data.split_manifest is None
+        else str(Path(config.data.split_manifest).resolve()))
+    mismatched = {}
+    if protocol["dataset_identity"] != expected_dataset:
+        mismatched["dataset_identity"] = {
+            "expected": expected_dataset,
+            "actual": protocol["dataset_identity"],
+        }
+    if protocol.get("split_manifest_identity") != expected_manifest:
+        mismatched["split_manifest_identity"] = {
+            "expected": expected_manifest,
+            "actual": protocol.get("split_manifest_identity"),
+        }
+    if mismatched:
+        raise ValueError(
+            f"normalization assets do not match training data: {mismatched}")
+    return protocol
+
+
+def _latest_checkpoint_asset_dir(config):
+    root = Path(config.checkpoint_dir)
+    if not root.is_dir():
+        return None
+    steps = sorted(
+        (path for path in root.iterdir()
+         if path.is_dir() and path.name.isdigit()),
+        key=lambda path: int(path.name),
+    )
+    if not steps:
+        return None
+    return steps[-1] / "assets" / config.data.asset_id
+
+
+def _validate_resume_contract(config, contract):
+    if not config.resume:
+        return
+    asset_dir = _latest_checkpoint_asset_dir(config)
+    path = None if asset_dir is None else asset_dir / "contactbench_training_config.json"
+    if path is None or not path.is_file():
+        if contract["profile"] == "paper_lora":
+            raise ValueError(
+                "paper_lora resume requires ContactBench training metadata "
+                "in the latest checkpoint")
+        return
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    if saved != contract:
+        changed = {
+            key: {"saved": saved.get(key), "requested": contract.get(key)}
+            for key in sorted(set(saved) | set(contract))
+            if saved.get(key) != contract.get(key)
+        }
+        raise ValueError(f"resume training configuration mismatch: {changed}")
+
+
+def _install_checkpoint_asset_saver(protocol, training_contract):
+    """Extend the pinned OpenPI assets callback without changing upstream."""
+    from openpi.shared import array_typing as at
+    from openpi.shared import normalize
+    import openpi.training.checkpoints as checkpoints
+
+    original = checkpoints.save_state
+
+    def save_state(checkpoint_manager, state, data_loader, step):
+        def save_assets(directory):
+            data_config = data_loader.data_config()
+            norm_stats = data_config.norm_stats
+            asset_id = data_config.asset_id
+            if norm_stats is None or asset_id is None:
+                raise ValueError(
+                    "ContactBench checkpoint requires normalization assets")
+            destination = Path(directory) / asset_id
+            normalize.save(destination, norm_stats)
+            write_protocol_metadata(destination, protocol)
+            (destination / "contactbench_training_config.json").write_text(
+                json.dumps(training_contract, indent=2, allow_nan=False) + "\n",
+                encoding="utf-8",
+            )
+
+        with at.disable_typechecking():
+            train_state, params = checkpoints._split_params(state)
+        checkpoint_manager.save(step, {
+            "assets": save_assets,
+            "train_state": train_state,
+            "params": {"params": params},
+        })
+
+    checkpoints.save_state = save_state
+    return original
 
 
 def main(argv=None):
     p = argparse.ArgumentParser()
-    p.add_argument("--profile", choices=("smoke", "smoke_no_ema", "smoke_lora", "paper"), required=True)
+    p.add_argument("--profile", choices=PROFILE_CHOICES, required=True)
     p.add_argument("--exp-name", required=True)
     p.add_argument("--data", default=str(DEFAULT_DATA))
     p.add_argument("--model-root", default=str(DEFAULT_MODEL_ROOT))
+    p.add_argument("--task", choices=("retrieve_card_from_deck", "tighten_screw_with_allen_key_from_table"), default="retrieve_card_from_deck")
+    p.add_argument("--split-manifest")
+    p.add_argument("--policy-hz", type=int, choices=(12,24))
     p.add_argument("--resume", action="store_true")
     p.add_argument("--overwrite", action="store_true")
+    p.add_argument("--batch-size", type=int)
+    p.add_argument("--num-train-steps", type=int)
+    p.add_argument("--num-workers", type=int)
+    p.add_argument("--save-interval", type=int)
+    p.add_argument("--log-interval", type=int)
     a = p.parse_args(argv)
     root = activate_openpi()
     config = install_dataset_factory(make_config(
         a.profile, exp_name=a.exp_name, data_path=a.data,
-        model_root=a.model_root, resume=a.resume, overwrite=a.overwrite))
+        model_root=a.model_root, resume=a.resume, overwrite=a.overwrite,
+        task=a.task, split_manifest=a.split_manifest, policy_hz=a.policy_hz,
+        batch_size=a.batch_size, num_train_steps=a.num_train_steps,
+        num_workers=a.num_workers, save_interval=a.save_interval,
+        log_interval=a.log_interval))
+    protocol = _load_and_validate_protocol(config)
+    training_contract = _training_contract(a.profile, config)
+    _validate_resume_contract(config, training_contract)
+    _install_checkpoint_asset_saver(protocol, training_contract)
     os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.90")
     os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", os.path.join(
         a.model_root, "cache", "jax"))

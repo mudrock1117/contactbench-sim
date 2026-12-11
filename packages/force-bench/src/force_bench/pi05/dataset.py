@@ -5,14 +5,22 @@ import dataclasses
 import numpy as np
 
 from force_bench.data.dataset import EpisodeWindowDataset, WindowSpec
-from force_bench.data.episode import discover_episodes, load_episode
-from force_bench.data.timebase import PolicyTimeConfig, causal_indices
+from force_bench.data.episode import discover_episodes
+from force_bench.data.timebase import PolicyTimeConfig
 from force_bench.dp.official_contract import validate_eef_episode_arrays
-from force_bench.dp.official_dataset import _pose_matrix
+from force_bench.dp.official_dataset import _pose_matrix, resolve_episode_splits
 from force_bench.robot.eef_action import encode_relative_eef, relative_eef_history
 from .official import activate_openpi
+from .action_protocol import sample_action_window
 
-PROMPT = "pick up the thin object on the table"
+CARD_PROMPT = "pick up the thin object on the table"
+ALLEN_KEY_PROMPT = "tighten the screw with the Allen key."
+PROMPT = CARD_PROMPT
+TASK_SPECS = {
+    "retrieve_card_from_deck": dict(prompt=CARD_PROMPT, policy_hz=24),
+    "tighten_screw_with_allen_key_from_table": dict(prompt=ALLEN_KEY_PROMPT, policy_hz=24),
+}
+ACTION_REPRESENTATION = "fixed_chunk_anchor_relative_eef_xyz_rot6d_absolute_gripper_width_m"
 ACTION_DIM = 10
 MODEL_ACTION_DIM = 32
 ACTION_HORIZON = 32
@@ -23,19 +31,32 @@ PHYSICS_HZ = 60
 class ContactBenchPi05Dataset:
     """One causal wrist observation and 32 fixed-anchor 10D EEF targets."""
 
-    def __init__(self, data_path, *, success_only=True, prompt=PROMPT):
+    def __init__(self, data_path, *, success_only=True, prompt=None, task="retrieve_card_from_deck", policy_hz=None, split_manifest=None, split="train"):
+        if task not in TASK_SPECS:
+            raise ValueError(f"unsupported pi0.5 task {task!r}")
+        spec = TASK_SPECS[task]
+        policy_hz = int(spec["policy_hz"] if policy_hz is None else policy_hz)
+        if task == "tighten_screw_with_allen_key_from_table" and policy_hz not in (12,24):
+            raise ValueError("Allen Key pi0.5 policy_hz must be 24 (official) or 12 (legacy)")
+        if task == "retrieve_card_from_deck" and policy_hz != 24:
+            raise ValueError("Card pi0.5 remains fixed at 24 Hz")
         timing = PolicyTimeConfig(
-            physics_hz=PHYSICS_HZ, policy_hz=POLICY_HZ,
+            physics_hz=PHYSICS_HZ, policy_hz=policy_hz,
             observation_horizon=1, action_horizon=ACTION_HORIZON)
         self.base = EpisodeWindowDataset(
-            discover_episodes(data_path, success_only=success_only),
+            (resolve_episode_splits(data_path, split_manifest, val_ratio=0.0, seed=0, success_only=success_only)[split]
+             if split_manifest else discover_episodes(data_path, success_only=success_only)),
             WindowSpec(
                 observation_horizon=1, action_horizon=ACTION_HORIZON,
                 camera_name="wrist", include_privileged=False,
                 policy_time_config=timing))
         if not len(self.base):
             raise ValueError(f"no pi0.5 windows under {data_path}")
-        self.prompt = str(prompt)
+        self.timing = timing
+        self.prompt = str(spec["prompt"] if prompt is None else prompt)
+        self.task = task
+        self.policy_hz = policy_hz
+        self.split = split
         self.episodes = {}
         for item in self.base.episodes:
             ep = item["episode"]
@@ -45,16 +66,22 @@ class ContactBenchPi05Dataset:
     def __len__(self):
         return len(self.base)
 
-    def __getitem__(self, index):
+    def action_window_metadata(self, index):
+        """Sampling metadata for diagnostics; never enters model observations."""
         sample = self.base[index]
         ep = self.episodes[str(sample["episode_id"])]
         anchor_s = float(np.asarray(sample["timestamp"])[-1])
-        query = anchor_s + np.arange(ACTION_HORIZON, dtype=np.float64) / POLICY_HZ
-        action_times = np.asarray(ep["timestamps"][:-1], dtype=np.float64)
-        indices = causal_indices(action_times, query)
-        if np.any(indices < 0) or np.any(indices >= len(ep["actions"])):
-            raise IndexError("pi0.5 action chunk crosses episode boundary")
-        anchor_index = int(indices[0])
+        window = sample_action_window(
+            np.asarray(ep["timestamps"][:-1], dtype=np.float64), anchor_s,
+            policy_hz=self.policy_hz, horizon=ACTION_HORIZON,
+            protocol=self.timing.sampling_protocol)
+        return sample, ep, window
+
+    def __getitem__(self, index):
+        sample, ep, window = self.action_window_metadata(index)
+        anchor_s = window.anchor_timestamp
+        indices = window.source_indices
+        anchor_index = window.anchor_index
         anchor = _pose_matrix(
             ep["action_anchor_tcp_pose_world_xyzw"][anchor_index])
         actions = np.stack([
@@ -81,8 +108,10 @@ class ContactBenchPi05Dataset:
             "timestamp": np.float64(anchor_s),
             "rgb_timestamp": np.float64(rgb_timestamp),
             "rgb_age_s": np.float64(anchor_s - rgb_timestamp),
-            "policy_hz": np.float32(POLICY_HZ),
-            "rgb_hz": np.float32(12.0),
+            "policy_hz": np.float32(self.policy_hz),
+            "task": self.task,
+            "action_representation": ACTION_REPRESENTATION,
+            "rgb_hz": np.float32(24.0),
         }
 
 

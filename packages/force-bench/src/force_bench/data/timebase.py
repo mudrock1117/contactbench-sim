@@ -4,18 +4,26 @@ from dataclasses import dataclass
 import numpy as np
 
 
+CAUSAL_PROTOCOL_LEGACY = "causal_v1_strict"
+CAUSAL_PROTOCOL = "causal_v2_tolerant"
+CAUSAL_PROTOCOLS = (CAUSAL_PROTOCOL_LEGACY, CAUSAL_PROTOCOL)
+
+
 @dataclass(frozen=True)
 class PolicyTimeConfig:
     physics_hz: float = 60.0
     policy_hz: float = 12.0
     observation_horizon: int = 2
     action_horizon: int = 16
+    sampling_protocol: str = CAUSAL_PROTOCOL
 
     def __post_init__(self):
         if self.physics_hz <= 0 or self.policy_hz <= 0 or self.policy_hz > self.physics_hz:
             raise ValueError("frequencies must be positive and policy_hz <= physics_hz")
         if self.observation_horizon < 1 or self.action_horizon < 1:
             raise ValueError("horizons must be positive")
+        if self.sampling_protocol not in CAUSAL_PROTOCOLS:
+            raise ValueError(f"unknown sampling protocol {self.sampling_protocol!r}")
 
     @property
     def policy_dt(self):
@@ -54,13 +62,42 @@ class PolicyFrameScheduler:
         self.step = 0
 
 
-def causal_indices(source_timestamps, query_timestamps):
-    """Newest source at or before each query; -1 means no causal sample."""
+def causal_tolerance(source_timestamps, query_timestamps, *,
+                     protocol=CAUSAL_PROTOCOL):
+    """Shared numerical boundary tolerance for causal timestamp operations."""
     source = np.asarray(source_timestamps, dtype=np.float64)
     query = np.asarray(query_timestamps, dtype=np.float64)
-    if source.ndim != 1 or query.ndim != 1 or len(source) == 0:
-        raise ValueError("timestamps must be vectors and source must be nonempty")
-    return np.searchsorted(source, query, side="right") - 1
+    if (source.ndim != 1 or query.ndim != 1 or len(source) == 0
+            or not np.isfinite(source).all() or not np.isfinite(query).all()
+            or (len(source) > 1 and not (np.diff(source) > 0).all())):
+        raise ValueError("timestamps must be finite increasing vectors")
+    if protocol == CAUSAL_PROTOCOL_LEGACY:
+        return 0.0
+    if protocol != CAUSAL_PROTOCOL:
+        raise ValueError(f"unknown sampling protocol {protocol!r}")
+    positive = np.diff(source)
+    interval = float(positive.min()) if len(positive) else 0.0
+    scale = max(1.0, float(np.max(np.abs(source))),
+                float(np.max(np.abs(query), initial=0.0)))
+    return max(32.0 * np.finfo(np.float64).eps * scale,
+               interval * 1.0e-6)
+
+
+def causal_indices(source_timestamps, query_timestamps, *,
+                   protocol=CAUSAL_PROTOCOL):
+    """Newest causally equivalent source sample for each query.
+
+    v2 admits only floating-point boundary error: one millionth of the
+    smallest positive source interval, still far below a physics frame.
+    """
+    source = np.asarray(source_timestamps, dtype=np.float64)
+    query = np.asarray(query_timestamps, dtype=np.float64)
+    tolerance = causal_tolerance(source, query, protocol=protocol)
+    indices = np.searchsorted(source, query + tolerance, side="right") - 1
+    valid = indices >= 0
+    if np.any(source[indices[valid]] > query[valid] + tolerance):
+        raise RuntimeError("causal sampling selected a true future sample")
+    return indices
 
 
 def policy_action_ticks(state_timestamps, config):
@@ -72,12 +109,14 @@ def policy_action_ticks(state_timestamps, config):
     return ticks[ticks + config.policy_dt <= timestamps[-1] + 1e-12]
 
 
-def resample_joint_actions(actions, state_timestamps, query_timestamps):
+def resample_joint_actions(actions, state_timestamps, query_timestamps, *,
+                           protocol=CAUSAL_PROTOCOL):
     """Sample the 60 Hz action active at each policy start timestamp."""
     actions = np.asarray(actions)
     state_timestamps = np.asarray(state_timestamps, dtype=np.float64)
     query = np.asarray(query_timestamps, dtype=np.float64)
-    indices = causal_indices(state_timestamps[:-1], query)
+    indices = causal_indices(
+        state_timestamps[:-1], query, protocol=protocol)
     if np.any(indices < 0) or np.any(indices >= len(actions)):
         raise ValueError("policy action query crosses the episode boundary")
     return actions[indices].copy(), indices.astype(np.int64)

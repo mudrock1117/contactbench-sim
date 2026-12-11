@@ -100,7 +100,7 @@ from force_bench.tasks.nut_bolt import (
     SDF_MARGIN,
     GAP,
 )
-from force_bench.rig import make_solver, Rig
+from force_bench.rig import make_solver
 
 # ── start pose (derived from the ground-truth mate by the helix relation) ─
 Z_START = 0.0135          # m — nut center: 12.5 mm below the mate, 3.5 mm of

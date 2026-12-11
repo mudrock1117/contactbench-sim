@@ -19,7 +19,10 @@ from force_bench.data.task_language import task_instruction
 from force_bench.data.timebase import ActionChunkExecutor, PolicyTimeConfig, PolicyFrameScheduler
 from force_bench.robot.actions import (EndEffectorActionAdapter, EndEffectorActionConfig,
                                        JointPositionActionAdapter)
-from force_bench.robot.eef_action import pose_xyzw_to_matrix, relative_eef_history
+from force_bench.robot.eef_action import (
+    decode_absolute_eef, encode_relative_eef, pose_xyzw_to_matrix,
+    _matrix_to_rotvec,
+    relative_eef_history)
 from force_bench.robot.eef_control import RelativeEEF10DActionAdapter
 
 
@@ -39,12 +42,18 @@ class PolicyEnvConfig:
     tactile_hz: float = 12.0
     tactile_size: int = 16
     time_config: PolicyTimeConfig | None = None
+    enable_task_physics: bool = False
+    enable_strict_qa: bool = False
 
     def __post_init__(self):
         if self.control_hz <= 0 or self.max_steps < 1:
             raise ValueError("control_hz and max_steps must be positive")
-        if self.action_type not in ("joint_position", "eef_delta", "eef_relative_10d"):
-            raise ValueError("action_type must be joint_position, eef_delta, or eef_relative_10d")
+        if self.action_type not in (
+                "joint_position","eef_delta","eef_relative_10d",
+                "eef_absolute_10d"):
+            raise ValueError(
+                "action_type must be joint_position, eef_delta, "
+                "eef_relative_10d, or eef_absolute_10d")
         if self.visual_mode not in ("none", "fixed", "wrist", "both"):
             raise ValueError("visual_mode must be none, fixed, wrist, or both")
         if self.rgb_fps <= 0 or self.observation_horizon < 1:
@@ -55,6 +64,8 @@ class PolicyEnvConfig:
                 not np.isclose(self.control_hz, self.time_config.policy_hz) or
                 self.observation_horizon != self.time_config.observation_horizon):
             raise ValueError("online control_hz/history must match PolicyTimeConfig")
+        if self.enable_strict_qa and not self.enable_task_physics:
+            raise ValueError("strict Allen-key QA requires task physics")
 
 
 class ClosedLoopPolicyEnv:
@@ -83,6 +94,7 @@ class ClosedLoopPolicyEnv:
         self.seed = int(seed)
         self.eef_action_config = eef_action_config
         self.scene = self.rig = self.action_adapter = self.observer = None
+        self.task_physics = None
         self.collector = None
         self.t = 0.0
         self.steps = 0
@@ -90,15 +102,36 @@ class ClosedLoopPolicyEnv:
         self.last_error = None
         self.rgb_cameras, self._history = {}, []
         self.chunk_executor = ActionChunkExecutor()
+        self._absolute_chunk = None
+        self._absolute_next = 0
         self._tactile_next = 0
         self._tactile_latest = None
+        # Optional post-physics observers are diagnostic side channels. They
+        # are empty by default and never contribute to observations or control.
+        self._physics_frame_observers = []
 
     def reset(self):
+        # Observers may hold buffers sized for the previous scene topology.
+        # A caller explicitly reattaches them after each reset.
+        self._physics_frame_observers = []
+        old_runtime = getattr(self, "task_physics", None)
+        if old_runtime is not None:
+            old_runtime.restore()
         if self.collector is not None:
             self._finish_collection({"status": "unvalidated", "success": None,
                                      "source": "policy_reset", "reason": "environment reset"})
         self.scene = self.scene_factory()
         self.rig = self.scene.rig
+        self.task_physics = (
+            getattr(self.scene, "task_physics", None)
+            or getattr(self.rig, "policy_physics", None))
+        if self.config.enable_task_physics:
+            if self.task_physics is None:
+                raise ValueError("scene does not expose a structured policy physics interface")
+            self.task_physics.reset()
+            self.task_physics.enable()
+        else:
+            self.task_physics = None
         if self.config.time_config is not None and not np.isclose(
                 self.rig.fps, self.config.time_config.physics_hz):
             raise ValueError("Rig state rate must match PolicyTimeConfig.physics_hz")
@@ -115,7 +148,9 @@ class ClosedLoopPolicyEnv:
                 EndEffectorActionConfig(), workspace_low=np.asarray(self.scene.env_lo, float),
                 workspace_high=np.asarray(self.scene.env_hi, float))
             self.tcp_adapter = EndEffectorActionAdapter(self.rig, eef_config)
-        if self.config.action_type in ("eef_delta", "eef_relative_10d") and self.tcp_adapter is None:
+        if self.config.action_type in (
+                "eef_delta","eef_relative_10d","eef_absolute_10d"
+                ) and self.tcp_adapter is None:
             raise ValueError("EEF actions require a scene with FrankaIK")
         if self.config.action_type == "joint_position":
             self.action_adapter = JointPositionActionAdapter(self.rig)
@@ -129,6 +164,8 @@ class ClosedLoopPolicyEnv:
             reset_evaluator(self.scene, self.rig, self.t)
         self.rgb_cameras, self._history = {}, []
         self.chunk_executor = ActionChunkExecutor()  # never cross an episode boundary
+        self._absolute_chunk = None
+        self._absolute_next = 0
         names = (["fixed", "wrist"] if self.config.visual_mode == "both"
                  else ([] if self.config.visual_mode == "none" else [self.config.visual_mode]))
         if names:
@@ -255,6 +292,14 @@ class ClosedLoopPolicyEnv:
         raise TimeoutError(
             f"sensors were not ready after {int(max_physics_frames)} physics frames")
 
+    def add_physics_frame_observer(self, observer):
+        """Attach a read-only callback invoked after each completed physics frame."""
+        if self.rig is None:
+            raise RuntimeError("reset must be called before attaching a physics observer")
+        if not callable(observer):
+            raise TypeError("physics frame observer must be callable")
+        self._physics_frame_observers.append(observer)
+
     def _physics_frame(self):
         frame_dt = 1.0 / float(self.rig.fps)
         sim_dt = frame_dt / self.rig.substeps
@@ -280,11 +325,26 @@ class ClosedLoopPolicyEnv:
         sample_gels = getattr(self.rig, "_sample_gels", None)
         if sample_gels is not None and getattr(self.rig, "gel_sensors", {}):
             solver_forces = self.rig._gel_solver_forces(self.rig.s0)
+            self.rig._policy_gel_solver_forces = dict(solver_forces)
             gel_forces = {}
             sample_gels(self.rig.s0, frame_dt, gel_forces, solver_forces)
             self.rig.last_forces.update(gel_forces)
+        if self.task_physics is not None:
+            self.task_physics.after_physics_frame(self.t)
+        for observer in tuple(self._physics_frame_observers):
+            observer(self.rig.s0, self.t)
 
-    def step(self, action):
+    def physical_state(self):
+        """Privileged evaluator state; deliberately excluded from observe()."""
+        if self.task_physics is None:
+            return None
+        return self.task_physics.latest
+
+    def step(self, action, *, _from_chunk=False):
+        if self.config.action_type=="eef_absolute_10d" and not _from_chunk:
+            raise RuntimeError(
+                "absolute EEF actions require replan()/step_next(); direct step() "
+                "would bypass fixed-chunk world-target conversion")
         if self.rig is None or self.done:
             raise RuntimeError("reset is required or the episode has ended")
         command_time = self.t
@@ -298,6 +358,7 @@ class ClosedLoopPolicyEnv:
                     self.done = True
                 observation = self.observe()
                 info = {"action_success": False, "reason": result.reason,
+                        "action_diagnostics": result.diagnostics,
                         "command_timestamp": command_time, "effective_until": self.t,
                         "truncated": False, "expert_replay_supported": False}
                 if self.done:
@@ -337,6 +398,7 @@ class ClosedLoopPolicyEnv:
             observation = self._with_history(observation)
             info = {"action_success": True, "action_clipped": result.clipped,
                     "joint_target": result.joint_target,
+                    "action_diagnostics": result.diagnostics,
                     "command_timestamp": command_time, "effective_until": self.t,
                     "truncated": truncated, "expert_replay_supported": False,
                     "evaluation": evaluation}
@@ -348,6 +410,8 @@ class ClosedLoopPolicyEnv:
             return observation, float(terminated), terminated, truncated and not terminated, info
         except Exception as error:
             self.last_error, self.done = f"{type(error).__name__}: {error}", True
+            if self.task_physics is not None:
+                self.task_physics.restore()
             if self.collector is not None:
                 self._finish_collection({"status": "failed", "success": False,
                                          "strict_success": False,
@@ -360,32 +424,142 @@ class ClosedLoopPolicyEnv:
                 "truncated": False, "termination_reason": "simulation_exception",
                 "expert_replay_supported": False}
 
-    def replan(self, actions):
-        """Replace any unexecuted policy chunk; actions are consumed once."""
-        if self.config.time_config is not None and len(actions) > self.config.time_config.action_horizon:
-            raise ValueError("predicted chunk exceeds PolicyTimeConfig.action_horizon")
-        self.chunk_executor.replan(actions)
-        if self.config.action_type == "eef_relative_10d":
-            self.action_adapter.set_chunk_anchor(self.t)
+    def replan(self, actions, *, diagnostic_anchor_world=None):
+        """Replace a chunk; optional anchor override is diagnostic-only."""
+        actions=np.asarray(actions)
+        if (self.config.time_config is not None
+                and len(actions)>self.config.time_config.action_horizon):
+            raise ValueError(
+                "predicted chunk exceeds PolicyTimeConfig.action_horizon")
+        self._absolute_chunk=None
+        self._absolute_next=0
+        if self.config.action_type=="eef_absolute_10d":
+            anchor=self.action_adapter.set_chunk_anchor(
+                self.t, world_from_tcp=diagnostic_anchor_world)
+            raw=actions.copy()
+            relative=[]
+            targets=[]
+            for action in raw:
+                target,width=decode_absolute_eef(action)
+                targets.append(target)
+                relative.append(encode_relative_eef(
+                    anchor.world_from_tcp,target,width))
+            self._absolute_chunk={
+                "raw":raw,
+                "targets":np.asarray(targets,dtype=np.float64)}
+            self.chunk_executor.replan(np.asarray(relative,dtype=np.float32))
+        else:
+            self.chunk_executor.replan(actions)
+            if self.config.action_type=="eef_relative_10d":
+                self.action_adapter.set_chunk_anchor(
+                    self.t, world_from_tcp=diagnostic_anchor_world)
 
     def step_next(self):
         """Execute exactly the next action from the current prediction chunk."""
-        return self.step(self.chunk_executor.pop())
+        absolute_index=self._absolute_next
+        result=self.step(self.chunk_executor.pop(),_from_chunk=True)
+        if self._absolute_chunk is not None:
+            observation,reward,terminated,truncated,info=result
+            raw=self._absolute_chunk["raw"][absolute_index]
+            target=self._absolute_chunk["targets"][absolute_index]
+            diagnostics=info.setdefault("action_diagnostics",{})
+            decoded=diagnostics.get("decoded_target_tcp_world")
+            decode_error=None
+            if decoded is not None:
+                decoded=np.asarray(decoded,float)
+                decode_error={
+                    "position_m":float(np.linalg.norm(
+                        decoded[:3,3]-target[:3,3])),
+                    "rotation_rad":float(np.linalg.norm(
+                        _matrix_to_rotvec(
+                            decoded[:3,:3].T@target[:3,:3])))}
+            diagnostics.update({
+                "action_representation":
+                    "world_absolute_eef_xyz_rot6d_absolute_gripper_width_m",
+                "raw_predicted_action_10d":raw.copy(),
+                "predicted_target_tcp_world":target.copy(),
+                "absolute_target_decode_error":decode_error})
+            self._absolute_next+=1
+        return result
 
-    def evaluate(self):
-        """Run an explicitly supplied task evaluator; never invent success."""
-        report = self._run_evaluator()
+    def run_post_policy_probe(self):
+        """Run the original two-way probe after verified physical release.
+
+        A failed precondition is a measured/unsupported QA result, not a
+        simulator exception. Unexpected probe failures still propagate, while
+        the external torque is unconditionally cleared.
+        """
+        runtime = self.task_physics
+        if runtime is None:
+            raise RuntimeError("task physics is disabled")
+        runtime.freeze_policy_end()
+        preconditions = runtime.probe_preconditions_report()
+        if not preconditions["can_probe"]:
+            runtime.events.append({
+                "event": "post_policy_probe_skipped",
+                "timestamp": runtime.policy_end_timestamp,
+                "failed_preconditions":
+                    list(preconditions["failed_preconditions"])})
+            return tuple()
+        frames = int(round(runtime.thresholds.probe_window_s * self.rig.fps))
+        try:
+            for name, torque in (
+                    ("loosen_way", -runtime.thresholds.probe_torque_Nm),
+                    ("tighten_way", runtime.thresholds.probe_torque_Nm)):
+                runtime.start_probe_window(name, torque)
+                for _ in range(frames):
+                    self._physics_frame()
+                runtime.finish_probe_window()
+            for _ in range(int(round(0.3 * self.rig.fps))):
+                self._physics_frame()
+            return tuple(runtime._probe_windows)
+        finally:
+            runtime.thread.probe = 0.0
+            runtime._probe_active = None
+
+    def evaluate(self, *, run_post_policy_probe=False, run_geometry_qa=False,
+                 evaluation_context="final"):
+        """Run independent QA with explicit partial/final verdict semantics."""
+
+        evaluation_context=str(evaluation_context)
+        if evaluation_context not in ("partial","final"):
+            raise ValueError("evaluation_context must be partial or final")
+        strict_requested = (
+            self.config.enable_strict_qa and evaluation_context == "final")
+        run_post_policy_probe = (
+            bool(run_post_policy_probe) or strict_requested)
+        run_geometry_qa = (
+            bool(run_geometry_qa) or strict_requested)
+        if self.task_physics is not None:
+            self.task_physics.freeze_policy_end()
+            self.task_physics.probe_preconditions_report()
+        if run_post_policy_probe:
+            self.run_post_policy_probe()
+        if run_geometry_qa:
+            if self.task_physics is None:
+                raise RuntimeError("task physics is disabled")
+            self.task_physics.geometry_checks()
+        report = self._run_evaluator(evaluation_context)
+        if self.task_physics is not None:
+            self.task_physics._evaluation_report = report
         path = getattr(self, "episode_path", None)
         if path is not None:
             atomic_json(Path(path) / "policy_evaluation.json", report)
+            if self.task_physics is not None:
+                self.task_physics.export_evidence(
+                    Path(path) / "allen_key_policy_evidence.json")
         return report
 
-    def _run_evaluator(self):
+    def _run_evaluator(self, evaluation_context="partial"):
+        from .evaluation import validate_evaluation_report
+
+        if self.task_physics is not None:
+            self.task_physics.evaluation_context=str(evaluation_context)
         report = dict(self.evaluator(self.scene, self.rig, self.t))
         for key in ("success", "strict_success", "physical_success"):
             if key in report and not isinstance(report[key], (bool, type(None))):
                 raise ValueError(f"evaluator {key} must be bool or None")
-        return report
+        return validate_evaluation_report(report)
 
     def _finish_collection(self, outcome):
         collector, self.collector = self.collector, None
@@ -398,6 +572,8 @@ class ClosedLoopPolicyEnv:
         return self.episode_path
 
     def close(self):
+        if self.task_physics is not None:
+            self.task_physics.restore()
         if self.collector is not None:
             self._finish_collection({"status": "unvalidated", "success": None,
                                      "source": "policy_close", "reason": "environment closed"})

@@ -112,12 +112,9 @@ def hide_stand_ins(model, name: str) -> None:
         return
     import newton
     flags = model.shape_flags.numpy().copy()
-    sb = model.shape_body.numpy()
-    bl = list(model.body_label)
     vis = int(newton.ShapeFlags.VISIBLE)
     for i, lbl in enumerate(model.shape_label):
         lbl = lbl or ""
-        body = bl[int(sb[i])] if sb[i] >= 0 else ""
         if any(_match(h, lbl, "") if h.startswith("=") else (h in lbl) for h in look["hide"]):
             flags[i] &= ~vis
     model.shape_flags.assign(flags)

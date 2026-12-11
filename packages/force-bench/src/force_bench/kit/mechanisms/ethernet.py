@@ -86,7 +86,6 @@ import numpy as np
 import trimesh
 import warp as wp
 
-import newton
 
 from force_bench.assets import make_newton_mesh, sdf_builds_deferred, set_body_mass
 from force_bench.kit.build import _setting, part_mass, pose_matrix, to_wp

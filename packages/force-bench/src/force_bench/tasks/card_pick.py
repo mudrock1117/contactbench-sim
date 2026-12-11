@@ -358,7 +358,7 @@ from force_bench.robot.franka import down_grasp_quat
 # press sweeps the pad in over the pack tops, and a case standing proud of
 # the fingertip would shovel the deck.
 import force_bench.tactile.task as GS
-from force_bench.rig import make_solver, set_finger_effort_limit, JD, Rig
+from force_bench.rig import make_solver, set_finger_effort_limit, JD
 from force_bench.assets import load_tm, make_newton_mesh, set_body_mass
 
 # measured geometry (m)

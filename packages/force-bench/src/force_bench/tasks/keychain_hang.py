@@ -208,7 +208,7 @@ from force_bench.probes import ForceProbe
 # hanging past the bench edge, and the FOV question is measured, not
 # assumed (CoP lands mid-pad: the tube sits 4.7-7.2 mm inside the pad).
 import force_bench.tactile.task as GS
-from force_bench.rig import make_solver, JD, Rig
+from force_bench.rig import make_solver
 from force_bench.assets import load_tm, make_newton_mesh, set_body_mass
 
 MM = 1000.0
@@ -765,8 +765,6 @@ def main():
     # as a NORMAL contact load; stand the ring vertical and the same pinch
     # has to carry all of it in FRICTION, and it walks out of the pads in
     # about a second no matter how hard it squeezes.
-    Q_HANG = Q_GRASP
-    P_HAT_H = P_HAT_G
     e2_thr = np.array([1.0, 0.0, 0.0])   # retreat direction: straight +x
 
     # start parked on the pinch ray, 30 mm further out and 45 mm up

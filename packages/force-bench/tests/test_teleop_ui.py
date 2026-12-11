@@ -3,16 +3,14 @@ projection math, and the web server's HTTP + WebSocket protocol.  The
 physics-backed acceptance checks are `force-bench teleop-ui --verify`."""
 import asyncio
 import json
-import os
 import socket
-import threading
 import time
 
 import numpy as np
 import pytest
 
 from force_bench.teleop.alarms import AlarmCfg, AlarmMonitor, Threshold
-from force_bench.teleop.inputs import (AXES, Edge, InputState, KeyboardInput, ScriptedInput, Segment,
+from force_bench.teleop.inputs import (Edge, InputState, KeyboardInput, ScriptedInput, Segment,
                                        deadzone, gamepad_to_state, script_by_name)
 
 
@@ -324,7 +322,7 @@ def test_spacemouse_robot_mapping_is_the_documented_one():
 
 def test_spacemouse_buttons_drive_the_jaw_and_invert_flips_axes():
     from force_bench.teleop.inputs import InputState
-    from force_bench.teleop.spacemouse import AXES6, Reading, SpaceMouseCfg, to_input_state
+    from force_bench.teleop.spacemouse import Reading, SpaceMouseCfg, to_input_state
     cfg = SpaceMouseCfg()
     st = InputState(source="spacemouse")
     to_input_state(Reading(buttons=frozenset({cfg.button_close})), st, cfg)

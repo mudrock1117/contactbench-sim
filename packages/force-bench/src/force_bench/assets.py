@@ -8,15 +8,11 @@ springs are replaced by joint drives (see assets/manifest.yaml).
 
 from __future__ import annotations
 
-import json
-import os
 import re
 from pathlib import Path
 
 import numpy as np
 import trimesh
-import warp as wp
-
 import newton
 
 from force_bench.paths import BODIES_DIR, SDF_CACHE
