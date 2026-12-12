@@ -98,9 +98,16 @@ def _latest_checkpoint_asset_dir(config):
     return steps[-1] / "assets" / config.data.asset_id
 
 
+_INITIALIZATION_PROVENANCE_FIELDS = (
+    "model_init",
+    "warm_start_checkpoint",
+)
+
+
 def _validate_resume_contract(config, contract):
+    """Validate resume fields while preserving experiment initialization provenance."""
     if not config.resume:
-        return
+        return dict(contract)
     asset_dir = _latest_checkpoint_asset_dir(config)
     path = None if asset_dir is None else asset_dir / "contactbench_training_config.json"
     if path is None or not path.is_file():
@@ -108,15 +115,22 @@ def _validate_resume_contract(config, contract):
             raise ValueError(
                 "paper_lora resume requires ContactBench training metadata "
                 "in the latest checkpoint")
-        return
+        return dict(contract)
     saved = json.loads(path.read_text(encoding="utf-8"))
-    if saved != contract:
+    effective = dict(contract)
+    for key in _INITIALIZATION_PROVENANCE_FIELDS:
+        if key not in saved:
+            raise ValueError(
+                f"resume training metadata is missing immutable provenance {key!r}")
+        effective[key] = saved[key]
+    if saved != effective:
         changed = {
-            key: {"saved": saved.get(key), "requested": contract.get(key)}
-            for key in sorted(set(saved) | set(contract))
-            if saved.get(key) != contract.get(key)
+            key: {"saved": saved.get(key), "requested": effective.get(key)}
+            for key in sorted(set(saved) | set(effective))
+            if saved.get(key) != effective.get(key)
         }
         raise ValueError(f"resume training configuration mismatch: {changed}")
+    return effective
 
 
 def _install_checkpoint_asset_saver(protocol, training_contract):
@@ -186,16 +200,19 @@ def main(argv=None):
         log_interval=a.log_interval, state_contract=a.state_contract,
         warm_start_checkpoint=a.warm_start_model))
     protocol = _load_and_validate_protocol(config)
+    training_contract = _validate_resume_contract(
+        config, _training_contract(a.profile, config))
     print(json.dumps({
-        "model_init": config.policy_metadata["model_init"],
-        "warm_start_checkpoint": config.policy_metadata["warm_start_checkpoint"],
-        "optimizer_restored": False,
+        "model_init": training_contract["model_init"],
+        "warm_start_checkpoint": training_contract["warm_start_checkpoint"],
+        "resume_requested": bool(config.resume),
+        "resume_source": (
+            "current_experiment_latest" if config.resume else None),
+        "optimizer_restore_requested": bool(config.resume),
         "normalizer_restored": False,
         "state_contract": config.policy_metadata["state_contract"],
         "state_dim": config.policy_metadata["state_dim"],
     }), flush=True)
-    training_contract = _training_contract(a.profile, config)
-    _validate_resume_contract(config, training_contract)
     _install_checkpoint_asset_saver(protocol, training_contract)
     os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.90")
     os.environ.setdefault("JAX_COMPILATION_CACHE_DIR", os.path.join(
