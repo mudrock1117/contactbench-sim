@@ -2,6 +2,11 @@ import copy
 import numpy as np
 import pytest
 
+from force_bench.robot.eef_action import pose_xyzw_to_matrix
+from force_bench.pi05.audit_qualified_cycle_memory import (
+    _canonical_tcp_poses, replay_failure_rollout,
+)
+
 from force_bench.pi05.progress_memory import (
     STATE_CONTRACT_QUALIFIED31, state_dim_for_contract,
 )
@@ -156,3 +161,50 @@ def test_r3a3_contract_guards_are_present_without_changing_old_contracts():
     assert "add_physics_frame_observer(update_qualified_cycle_memory)" in runtime
     assert "STATE_CONTRACT_CYCLE30: 30" in (root / "progress_memory.py").read_text(encoding="utf-8")
     assert "STATE_CONTRACT_PROGRESS24: 24" in (root / "progress_memory.py").read_text(encoding="utf-8")
+
+
+def test_failure_replay_accepts_pose7_and_se3_with_identical_qualification(tmp_path):
+    poses, timestamps = _trajectory(cycles=3)
+    calibration = calibrate_qualified_cycle_memory([poses], [timestamps])
+    matrices = np.stack([pose_xyzw_to_matrix(pose) for pose in poses])
+    pose_path = tmp_path / "pose7.npz"
+    matrix_path = tmp_path / "matrix.npz"
+    screw = np.linspace(-1.0, 0.0, len(poses))
+    np.savez(pose_path, timestamp=timestamps, tcp_world=poses,
+             screw_angle_rad=screw)
+    np.savez(matrix_path, timestamp=timestamps, tcp_world=matrices,
+             screw_angle_rad=screw)
+    pose_report = replay_failure_rollout(pose_path, calibration)
+    matrix_report = replay_failure_rollout(matrix_path, calibration)
+    for key in ("at_23_93_s", "at_27_58_s", "final"):
+        assert pose_report[key] == matrix_report[key]
+    assert (pose_report["post_23_93_completed_segments"]
+            == matrix_report["post_23_93_completed_segments"])
+
+
+def test_matrix_pose_adapter_round_trip_matches_original_se3():
+    poses, _ = _trajectory(cycles=1)
+    matrices = np.stack([pose_xyzw_to_matrix(pose) for pose in poses[::17]])
+    converted = _canonical_tcp_poses(matrices)
+    reconstructed = np.stack([
+        pose_xyzw_to_matrix(pose) for pose in converted])
+    np.testing.assert_allclose(reconstructed, matrices, rtol=0.0, atol=1e-6)
+    pose7 = _canonical_tcp_poses(poses[::17])
+    np.testing.assert_allclose(
+        np.stack([pose_xyzw_to_matrix(pose) for pose in pose7]),
+        matrices, rtol=0.0, atol=1e-6)
+
+
+def test_matrix_pose_adapter_rejects_malformed_and_nonfinite():
+    malformed = np.eye(4, dtype=np.float64)[None]
+    malformed[0, 3, 0] = 1.0
+    with pytest.raises(ValueError, match="homogeneous"):
+        _canonical_tcp_poses(malformed)
+    malformed = np.eye(4, dtype=np.float64)[None]
+    malformed[0, :3, :3] *= 2.0
+    with pytest.raises(ValueError, match="proper SO\\(3\\)"):
+        _canonical_tcp_poses(malformed)
+    nonfinite = np.eye(4, dtype=np.float64)[None]
+    nonfinite[0, 0, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        _canonical_tcp_poses(nonfinite)

@@ -6,8 +6,8 @@ import json
 from pathlib import Path
 import numpy as np
 
+from force_bench.robot.eef_action import pose_xyzw_to_matrix
 from .cycle_memory import CycleMemory
-from .dataset import ContactBenchPi05Dataset
 from .progress_memory import STATE_CONTRACT_PROGRESS24
 from .qualified_cycle_memory import (
     QualifiedCycleMemory,
@@ -46,15 +46,94 @@ def _summary(poses, times, ids, calibration):
     return rows
 
 
+
+def _rotation_matrix_to_xyzw(rotation):
+    """Convert a validated SO(3) matrix to the repository xyzw convention."""
+    rotation = np.asarray(rotation, dtype=np.float64)
+    if rotation.shape != (3, 3) or not np.isfinite(rotation).all():
+        raise ValueError("rotation matrix must be finite shape [3,3]")
+    if (not np.allclose(rotation.T @ rotation, np.eye(3), rtol=0.0, atol=1e-6)
+            or not np.isclose(np.linalg.det(rotation), 1.0, rtol=0.0, atol=1e-6)):
+        raise ValueError("tcp_world rotation is not a proper SO(3) matrix")
+    trace = float(np.trace(rotation))
+    if trace > 0.0:
+        scale = 2.0 * np.sqrt(trace + 1.0)
+        w = 0.25 * scale
+        x = (rotation[2, 1] - rotation[1, 2]) / scale
+        y = (rotation[0, 2] - rotation[2, 0]) / scale
+        z = (rotation[1, 0] - rotation[0, 1]) / scale
+    else:
+        index = int(np.argmax(np.diag(rotation)))
+        if index == 0:
+            scale = 2.0 * np.sqrt(1.0 + rotation[0, 0]
+                                  - rotation[1, 1] - rotation[2, 2])
+            x = 0.25 * scale
+            y = (rotation[0, 1] + rotation[1, 0]) / scale
+            z = (rotation[0, 2] + rotation[2, 0]) / scale
+            w = (rotation[2, 1] - rotation[1, 2]) / scale
+        elif index == 1:
+            scale = 2.0 * np.sqrt(1.0 + rotation[1, 1]
+                                  - rotation[0, 0] - rotation[2, 2])
+            x = (rotation[0, 1] + rotation[1, 0]) / scale
+            y = 0.25 * scale
+            z = (rotation[1, 2] + rotation[2, 1]) / scale
+            w = (rotation[0, 2] - rotation[2, 0]) / scale
+        else:
+            scale = 2.0 * np.sqrt(1.0 + rotation[2, 2]
+                                  - rotation[0, 0] - rotation[1, 1])
+            x = (rotation[0, 2] + rotation[2, 0]) / scale
+            y = (rotation[1, 2] + rotation[2, 1]) / scale
+            z = 0.25 * scale
+            w = (rotation[1, 0] - rotation[0, 1]) / scale
+    quaternion = np.asarray([x, y, z, w], dtype=np.float64)
+    norm = float(np.linalg.norm(quaternion))
+    if not np.isfinite(quaternion).all() or norm < 1e-12:
+        raise ValueError("matrix conversion produced an invalid quaternion")
+    quaternion /= norm
+    if quaternion[3] < 0.0:
+        quaternion = -quaternion
+    return quaternion
+
+
+def _canonical_tcp_poses(tcp_world):
+    """Return finite canonical xyz+xyzw poses from either supported schema."""
+    values = np.asarray(tcp_world, dtype=np.float64)
+    if values.ndim == 2 and values.shape[1] == 7:
+        if not np.isfinite(values).all():
+            raise ValueError("tcp_world xyz+xyzw poses must be finite")
+        poses = values.copy()
+        norms = np.linalg.norm(poses[:, 3:7], axis=1)
+        if np.any(~np.isfinite(norms)) or np.any(norms < 1e-12):
+            raise ValueError("tcp_world contains a degenerate quaternion")
+        poses[:, 3:7] /= norms[:, None]
+        return poses
+    if values.ndim != 3 or values.shape[1:] != (4, 4):
+        raise ValueError("failure replay tcp_world must be [N,7] or [N,4,4]")
+    if not np.isfinite(values).all():
+        raise ValueError("tcp_world SE(3) matrices must be finite")
+    poses = np.empty((len(values), 7), dtype=np.float64)
+    for index, transform in enumerate(values):
+        if not np.allclose(
+                transform[3], np.asarray([0.0, 0.0, 0.0, 1.0]),
+                rtol=0.0, atol=1e-8):
+            raise ValueError(
+                f"tcp_world[{index}] has an invalid homogeneous last row")
+        quaternion = _rotation_matrix_to_xyzw(transform[:3, :3])
+        pose = np.r_[transform[:3, 3], quaternion]
+        reconstructed = pose_xyzw_to_matrix(pose)
+        if not np.allclose(reconstructed, transform, rtol=0.0, atol=1e-6):
+            raise ValueError(
+                f"tcp_world[{index}] matrix/xyzw round-trip mismatch")
+        poses[index] = pose
+    return poses
+
 def replay_failure_rollout(path, calibration):
     with np.load(path, allow_pickle=False) as data:
         timestamps = np.asarray(data["timestamp"], np.float64)
-        poses = np.asarray(data["tcp_world"], np.float64)
-        if poses.ndim == 3 and poses.shape[1:] == (4, 4):
-            # Preserve measured translation and convert matrix quaternion explicitly.
-            raise ValueError("failure replay requires tcp_world xyz+xyzw [N,7]")
+        poses = _canonical_tcp_poses(data["tcp_world"])
         if poses.shape != (len(timestamps), 7):
-            raise ValueError("failure replay tcp_world must be [N,7]")
+            raise ValueError(
+                "failure replay tcp_world length must match timestamp")
         screw = (np.asarray(data["screw_angle_rad"], np.float64)
                  if "screw_angle_rad" in data else None)
     raw = CycleMemory(axis=np.asarray(calibration["cycle_axis"]))
@@ -100,6 +179,7 @@ def replay_failure_rollout(path, calibration):
 
 
 def main(argv=None):
+    from .dataset import ContactBenchPi05Dataset
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", required=True)
     parser.add_argument("--split-manifest", required=True)
