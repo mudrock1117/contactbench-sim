@@ -14,10 +14,12 @@ PROGRESS_MEMORY_DIM = 14
 STATE_CONTRACT_LEGACY = "relative_eef_10d"
 STATE_CONTRACT_PROGRESS24 = "relative_eef_10d_measured_path_24d"
 STATE_CONTRACT_CYCLE30 = "relative_eef_10d_measured_path_cycle_30d"
+STATE_CONTRACT_QUALIFIED31 = "relative_eef_10d_measured_path_qualified_cycle_31d"
 STATE_DIMS = {
     STATE_CONTRACT_LEGACY: 10,
     STATE_CONTRACT_PROGRESS24: 24,
     STATE_CONTRACT_CYCLE30: 30,
+    STATE_CONTRACT_QUALIFIED31: 31,
 }
 
 

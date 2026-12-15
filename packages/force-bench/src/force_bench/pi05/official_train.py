@@ -14,7 +14,7 @@ from .compute_norm_stats import write_protocol_metadata
 from .inference import _validate_protocol_metadata
 from .progress_memory import (
     STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
-    STATE_CONTRACT_CYCLE30,
+    STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31,
 )
 
 
@@ -66,6 +66,15 @@ def _training_contract(profile, config):
             "cycle_minimum_reversal_rotation_rad":
                 config.policy_metadata[
                     "cycle_minimum_reversal_rotation_rad"],
+        })
+    if config.policy_metadata["state_contract"] == STATE_CONTRACT_QUALIFIED31:
+        contract.update({
+            "qualified_cycle_memory_version":
+                config.policy_metadata["qualified_cycle_memory_version"],
+            "qualification_calibration_version":
+                config.policy_metadata["qualification_calibration_version"],
+            "qualification_calibration":
+                config.policy_metadata["qualification_calibration"],
         })
     return contract
 
@@ -208,7 +217,7 @@ def main(argv=None):
     p.add_argument("--log-interval", type=int)
     p.add_argument("--state-contract", choices=(
         STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
-        STATE_CONTRACT_CYCLE30),
+        STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31),
         default=STATE_CONTRACT_LEGACY)
     p.add_argument("--warm-start-model")
     a = p.parse_args(argv)

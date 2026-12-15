@@ -12,12 +12,17 @@ from .dataset import (
 from .progress_memory import (
     PROGRESS_MEMORY_VERSION, STATE_CONTRACT_LEGACY,
     STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
+    STATE_CONTRACT_QUALIFIED31,
     state_dim_for_contract,
 )
 from .cycle_memory import (
     CYCLE_MEMORY_VERSION, CYCLE_AXIS_CALIBRATION,
     DEFAULT_SMOOTHING_WINDOW_S, DEFAULT_DIRECTION_DEADBAND_RAD,
     DEFAULT_MIN_REVERSAL_ROTATION_RAD,
+)
+from .qualified_cycle_memory import (
+    QUALIFIED_CYCLE_MEMORY_VERSION, QUALIFICATION_CALIBRATION_VERSION,
+    _validate_calibration,
 )
 from .official import activate_openpi
 
@@ -28,6 +33,7 @@ ALLEN_KEY_ASSET_ID = "contactbench_allen_key_24hz"
 ALLEN_KEY_ASSET_ID_12HZ = "contactbench_allen_key"
 R3A1_PROGRESS24_ASSET_ID = "contactbench_allen_key_r3a1_progress24_24hz"
 R3A2_CYCLE30_ASSET_ID = "contactbench_allen_key_r3a2_cycle30_24hz"
+R3A3_QUALIFIED31_ASSET_ID = "contactbench_allen_key_r3a3_qualified_cycle31_24hz"
 PROFILE_CHOICES = ("smoke", "smoke_no_ema", "smoke_lora", "paper", "paper_lora")
 SMOKE_PROFILES = frozenset(("smoke", "smoke_no_ema", "smoke_lora"))
 LORA_PROFILES = frozenset(("smoke_lora", "paper_lora"))
@@ -90,6 +96,10 @@ def _strict_model_transforms(model_config, prompt):
 def _asset_id(task, policy_hz, state_contract):
     if not task.startswith("tighten_screw"):
         return ASSET_ID
+    if state_contract == STATE_CONTRACT_QUALIFIED31:
+        if policy_hz != 24:
+            raise ValueError("R3-A3 qualified cycle state contract requires 24 Hz")
+        return R3A3_QUALIFIED31_ASSET_ID
     if state_contract == STATE_CONTRACT_CYCLE30:
         if policy_hz != 24:
             raise ValueError("R3-A2 cycle state contract requires 24 Hz")
@@ -131,6 +141,35 @@ def _load_cycle_axis(assets_dir, asset_id, state_contract):
         raise ValueError(f"R3-A2 protocol cycle_axis must be unit length, got {norm}")
     return tuple(float(value) for value in axis)
 
+
+def _load_qualified_calibration(assets_dir, asset_id, state_contract):
+    if state_contract != STATE_CONTRACT_QUALIFIED31:
+        return None
+    path = Path(assets_dir) / asset_id / "contactbench_protocol.json"
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"R3-A3 qualification protocol is required: {path}")
+    protocol = json.loads(path.read_text(encoding="utf-8"))
+    expected = {
+        "asset_id": asset_id,
+        "state_contract": STATE_CONTRACT_QUALIFIED31,
+        "state_dim": 31,
+        "qualified_cycle_memory_version": QUALIFIED_CYCLE_MEMORY_VERSION,
+        "qualification_calibration_version": QUALIFICATION_CALIBRATION_VERSION,
+        "fit_split": "train",
+        "privileged_labels_used": False,
+        "validation_refit": False,
+        "seed35_read": False,
+    }
+    mismatched = {key: {"expected": value, "actual": protocol.get(key)}
+                  for key, value in expected.items()
+                  if protocol.get(key) != value}
+    if mismatched:
+        raise ValueError(f"R3-A3 qualification protocol mismatch: {mismatched}")
+    calibration = protocol.get("qualification_calibration")
+    _validate_calibration(calibration)
+    return calibration
+
 @dataclasses.dataclass(frozen=True)
 class ContactBenchDataFactory:
     data_path: str
@@ -142,6 +181,7 @@ class ContactBenchDataFactory:
     policy_hz: int = 24
     state_contract: str = STATE_CONTRACT_LEGACY
     cycle_axis: tuple[float, float, float] | None = None
+    qualified_cycle_calibration: dict | None = None
 
     def create(self, assets_dirs, model_config):
         stats = None
@@ -173,7 +213,8 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
                 warm_start_checkpoint=None):
     state_contract = str(state_contract)
     state_dim = state_dim_for_contract(state_contract)
-    if state_contract in (STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30) and task != "tighten_screw_with_allen_key_from_table":
+    if state_contract in (STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
+                          STATE_CONTRACT_QUALIFIED31) and task != "tighten_screw_with_allen_key_from_table":
         raise ValueError("R3-A1 progress state contract is Allen Key only")
     if warm_start_checkpoint is not None and resume:
         raise ValueError("warm start is a new experiment and cannot use --resume")
@@ -227,6 +268,8 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
     asset_id = _asset_id(task, policy_hz, state_contract)
     assets_dir = root / "assets"
     cycle_axis = _load_cycle_axis(assets_dir, asset_id, state_contract)
+    qualified_cycle_calibration = _load_qualified_calibration(
+        assets_dir, asset_id, state_contract)
 
     model_config = pi0_config.Pi0Config(
         pi05=True, action_dim=MODEL_ACTION_DIM,
@@ -247,7 +290,8 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
             asset_id=asset_id,
             split_manifest=(None if split_manifest is None else str(split_manifest)),
             policy_hz=policy_hz, state_contract=state_contract,
-            cycle_axis=cycle_axis),
+            cycle_axis=cycle_axis,
+            qualified_cycle_calibration=qualified_cycle_calibration),
         assets_base_dir=str(root / "assets"),
         checkpoint_base_dir=str(root / "checkpoints"),
         seed=0,
@@ -293,11 +337,13 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
             "progress_memory_version": (
                 PROGRESS_MEMORY_VERSION
                 if state_contract in (
-                    STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30)
+                    STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
+                    STATE_CONTRACT_QUALIFIED31)
                 else None),
             "progress_memory_hz": (
                 60 if state_contract in (
-                    STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30)
+                    STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
+                    STATE_CONTRACT_QUALIFIED31)
                 else None),
             "cycle_memory_version": (
                 CYCLE_MEMORY_VERSION
@@ -320,6 +366,13 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
             "cycle_minimum_reversal_rotation_rad": (
                 DEFAULT_MIN_REVERSAL_ROTATION_RAD
                 if state_contract == STATE_CONTRACT_CYCLE30 else None),
+            "qualified_cycle_memory_version": (
+                QUALIFIED_CYCLE_MEMORY_VERSION
+                if state_contract == STATE_CONTRACT_QUALIFIED31 else None),
+            "qualification_calibration_version": (
+                QUALIFICATION_CALIBRATION_VERSION
+                if state_contract == STATE_CONTRACT_QUALIFIED31 else None),
+            "qualification_calibration": qualified_cycle_calibration,
             "model_init": "warm_start" if warm_start_checkpoint is not None else "pretrained_base",
             "warm_start_checkpoint": (
                 None if warm_start_checkpoint is None else str(warm_start_checkpoint)),
@@ -342,7 +395,8 @@ def install_dataset_factory(config):
             policy_hz=config.data.policy_hz,
             split_manifest=config.data.split_manifest, split="train",
             state_contract=config.data.state_contract,
-            cycle_axis=config.data.cycle_axis)
+            cycle_axis=config.data.cycle_axis,
+            qualified_cycle_calibration=config.data.qualified_cycle_calibration)
 
     data_loader.create_torch_dataset = create_torch_dataset
     return config

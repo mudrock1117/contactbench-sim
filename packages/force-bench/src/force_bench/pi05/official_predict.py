@@ -10,7 +10,7 @@ from .dataset import ContactBenchPi05Dataset
 from .inference import load_policy
 from .progress_memory import (
     STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
-    STATE_CONTRACT_CYCLE30,
+    STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31,
 )
 
 
@@ -27,7 +27,7 @@ def main(argv=None):
     p.add_argument("--split", choices=("train","validation"), default="train")
     p.add_argument("--state-contract", choices=(
         STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
-        STATE_CONTRACT_CYCLE30),
+        STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31),
         default=STATE_CONTRACT_LEGACY)
     a = p.parse_args(argv)
     config, policy = load_policy(
@@ -39,7 +39,8 @@ def main(argv=None):
         a.data, task=a.task, policy_hz=a.policy_hz,
         split_manifest=a.split_manifest, split=a.split,
         state_contract=a.state_contract,
-        cycle_axis=config.data.cycle_axis)[0]
+        cycle_axis=config.data.cycle_axis,
+        qualified_cycle_calibration=config.data.qualified_cycle_calibration)[0]
     result = policy.infer({
         "wrist_rgb": item["wrist_rgb"],
         "state": item["state"],

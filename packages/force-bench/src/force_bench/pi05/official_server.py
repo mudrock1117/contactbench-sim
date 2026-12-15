@@ -12,7 +12,8 @@ from .dataset import TASK_SPECS
 from .inference import load_policy
 from .progress_memory import (
     STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
-    STATE_CONTRACT_CYCLE30, state_dim_for_contract,
+    STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31,
+    state_dim_for_contract,
 )
 
 
@@ -30,7 +31,7 @@ def main(argv=None):
     p.add_argument("--policy-hz", type=int, choices=(12,24))
     p.add_argument("--state-contract", choices=(
         STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
-        STATE_CONTRACT_CYCLE30),
+        STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31),
         default=STATE_CONTRACT_LEGACY)
     a = p.parse_args(argv)
     configured_hz = int(TASK_SPECS[a.task]["policy_hz"] if a.policy_hz is None else a.policy_hz)
@@ -79,6 +80,9 @@ def main(argv=None):
                                 f"actual_state_dim={state.shape[0] if state.ndim == 1 else state.shape}, "
                                 f"asset_id={config.data.asset_id!r}")
                         expected_cycle_axis = config.data.cycle_axis
+                        if (expected_cycle_axis is None
+                                and config.data.qualified_cycle_calibration is not None):
+                            expected_cycle_axis = config.data.qualified_cycle_calibration["cycle_axis"]
                         if expected_cycle_axis is None:
                             if request_cycle_axis.size:
                                 raise ValueError(
@@ -97,7 +101,7 @@ def main(argv=None):
                             raise ValueError(
                                 f"state dimension mismatch: expected={expected_dim}, "
                                 f"actual={state.shape}, contract={a.state_contract!r}, "
-                                f"asset_id={_.data.asset_id!r}")
+                                f"asset_id={config.data.asset_id!r}")
                         result = policy.infer({
                             "wrist_rgb": wrist.transpose(1, 2, 0),
                             "state": state,

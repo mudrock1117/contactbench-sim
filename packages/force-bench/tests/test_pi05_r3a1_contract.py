@@ -6,7 +6,7 @@ import pytest
 from force_bench.pi05.progress_memory import (
     STATE_CONTRACT_LEGACY,
     STATE_CONTRACT_PROGRESS24,
-    STATE_CONTRACT_CYCLE30,
+    STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31,
 )
 
 
@@ -104,7 +104,9 @@ def test_contactbench_input_accepts_only_explicit_10_or_24_state():
         "state"].shape == (24,)
     assert transform({**base, "state": np.zeros(30, np.float32)})[
         "state"].shape == (30,)
-    with pytest.raises(ValueError, match=r"\[10\].*\[24\].*\[30\]"):
+    assert transform({**base, "state": np.zeros(31, np.float32)})[
+        "state"].shape == (31,)
+    with pytest.raises(ValueError, match=r"\[10\].*\[24\].*\[30\].*\[31\]"):
         transform({**base, "state": np.zeros(11, np.float32)})
 
 
