@@ -6,11 +6,12 @@ import pytest
 from force_bench.pi05.progress_memory import (
     STATE_CONTRACT_LEGACY,
     STATE_CONTRACT_PROGRESS24,
+    STATE_CONTRACT_CYCLE30,
 )
 
 
 def _protocol(contract, asset_id):
-    return {
+    result = {
         "task": "tighten_screw_with_allen_key_from_table",
         "asset_id": asset_id,
         "policy_hz": 24,
@@ -24,14 +25,33 @@ def _protocol(contract, asset_id):
         "split_manifest_identity": "/datasets/d3/split.json",
         "fit_split": "train",
         "seed35_read": False,
-        "state_dim": 24 if contract == STATE_CONTRACT_PROGRESS24 else 10,
+        "state_dim": (
+            30 if contract == STATE_CONTRACT_CYCLE30
+            else 24 if contract == STATE_CONTRACT_PROGRESS24 else 10),
         "state_contract": contract,
         "progress_memory_version": (
             "measured_path_memory_v1"
-            if contract == STATE_CONTRACT_PROGRESS24 else None),
+            if contract in (
+                STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30)
+            else None),
         "progress_memory_hz": (
-            60 if contract == STATE_CONTRACT_PROGRESS24 else None),
+            60 if contract in (
+                STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30)
+            else None),
     }
+    if contract == STATE_CONTRACT_CYCLE30:
+        result.update({
+            "cycle_memory_version": "measured_cycle_memory_v1",
+            "cycle_axis": [1.0, 0.0, 0.0],
+            "cycle_axis_calibration":
+                "train_measured_tcp_rotvec_uncentered_pca_v1",
+            "cycle_axis_fit_split": "train",
+            "cycle_axis_privileged_labels_used": False,
+            "cycle_smoothing_window_s": 0.25,
+            "cycle_direction_deadband_rad": 0.02,
+            "cycle_minimum_reversal_rotation_rad": 0.20,
+        })
+    return result
 
 
 def test_r3a1_protocol_mismatch_fails_without_shape_guessing():
@@ -82,7 +102,9 @@ def test_contactbench_input_accepts_only_explicit_10_or_24_state():
         "state"].shape == (10,)
     assert transform({**base, "state": np.zeros(24, np.float32)})[
         "state"].shape == (24,)
-    with pytest.raises(ValueError, match=r"\[10\] or \[24\]"):
+    assert transform({**base, "state": np.zeros(30, np.float32)})[
+        "state"].shape == (30,)
+    with pytest.raises(ValueError, match=r"\[10\].*\[24\].*\[30\]"):
         transform({**base, "state": np.zeros(11, np.float32)})
 
 
@@ -242,3 +264,67 @@ def test_resume_and_warm_start_remain_mutually_exclusive(tmp_path):
             resume=True,
             warm_start_checkpoint="/models/39999",
         )
+
+
+def test_r3a2_protocol_and_server_contract_are_explicit():
+    from force_bench.pi05.config import R3A2_CYCLE30_ASSET_ID
+    from force_bench.pi05.inference import _validate_protocol_metadata
+
+    protocol = _protocol(
+        STATE_CONTRACT_CYCLE30, R3A2_CYCLE30_ASSET_ID)
+    _validate_protocol_metadata(
+        protocol,
+        asset_id=R3A2_CYCLE30_ASSET_ID,
+        expected_policy_hz=24,
+        expected_task="tighten_screw_with_allen_key_from_table",
+        expected_state_contract=STATE_CONTRACT_CYCLE30)
+    wrong = dict(protocol)
+    wrong["cycle_axis"] = [0.0, 0.0, 0.0]
+    with pytest.raises(ValueError, match="cycle_axis"):
+        _validate_protocol_metadata(
+            wrong,
+            asset_id=R3A2_CYCLE30_ASSET_ID,
+            expected_policy_hz=24,
+            expected_task="tighten_screw_with_allen_key_from_table",
+            expected_state_contract=STATE_CONTRACT_CYCLE30)
+
+    source = (
+        Path(__file__).parents[1] / "src" / "force_bench" / "pi05"
+        / "official_server.py").read_text(encoding="utf-8")
+    assert '"state_dim": state_dim_for_contract(a.state_contract)' in source
+    assert "cycle_axis mismatch between client and checkpoint asset" in source
+
+
+def test_r3a2_config_uses_new_asset_and_can_warm_start_r3a1(
+        tmp_path):
+    from force_bench.pi05.config import (
+        R3A2_CYCLE30_ASSET_ID,
+        make_config,
+    )
+
+    asset = tmp_path / "assets" / R3A2_CYCLE30_ASSET_ID
+    asset.mkdir(parents=True)
+    protocol = _protocol(
+        STATE_CONTRACT_CYCLE30, R3A2_CYCLE30_ASSET_ID)
+    (asset / "contactbench_protocol.json").write_text(
+        __import__("json").dumps(protocol), encoding="utf-8")
+    warm = tmp_path / "checkpoints" / "r3a1" / "39999"
+    config = make_config(
+        "paper_lora",
+        exp_name="r3a2",
+        model_root=tmp_path,
+        task="tighten_screw_with_allen_key_from_table",
+        state_contract=STATE_CONTRACT_CYCLE30,
+        warm_start_checkpoint=warm,
+    )
+    assert config.data.asset_id == R3A2_CYCLE30_ASSET_ID
+    assert config.data.cycle_axis == (1.0, 0.0, 0.0)
+    assert config.policy_metadata["state_dim"] == 30
+    assert config.policy_metadata["state_contract"] == STATE_CONTRACT_CYCLE30
+    assert config.policy_metadata["model_init"] == "warm_start"
+    assert config.policy_metadata["warm_start_checkpoint"] == str(warm)
+    # pi0.5 state is discrete prompt input; action/backbone parameter shapes
+    # remain the already validated 32D model shapes.
+    assert config.model.pi05
+    assert config.model.action_dim == 32
+    assert config.model.action_horizon == 32

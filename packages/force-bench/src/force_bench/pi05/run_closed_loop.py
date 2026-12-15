@@ -18,7 +18,11 @@ from .closed_loop_diagnostics import (
     Pi05ClosedLoopDiagnostics, decoded_targets)
 from .progress_memory import (
     MeasuredPathMemory, STATE_CONTRACT_LEGACY,
-    STATE_CONTRACT_PROGRESS24, state_dim_for_contract,
+    STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
+    state_dim_for_contract,
+)
+from .cycle_memory import (
+    CYCLE_MEMORY_VERSION, CYCLE_AXIS_CALIBRATION, CycleMemory,
 )
 
 
@@ -31,7 +35,7 @@ def _policy_stream(observation):
     return observation
 
 
-def _model_input(observation, *, state_contract=STATE_CONTRACT_LEGACY, memory=None):
+def _model_input(observation, *, state_contract=STATE_CONTRACT_LEGACY, memory=None, cycle_memory=None):
     stream = _policy_stream(observation)
     rgb = np.asarray(stream["rgb"], np.uint8)
     if rgb.shape != (3, 240, 320) or not bool(stream["rgb_valid"]):
@@ -42,10 +46,15 @@ def _model_input(observation, *, state_contract=STATE_CONTRACT_LEGACY, memory=No
     width = float(observation["robot_joint_position"][7:9].sum())
     state10 = relative_eef_history(
         pose[None], np.asarray([width]), pose)[0].astype(np.float32)
-    if state_contract == STATE_CONTRACT_PROGRESS24:
+    if state_contract in (STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30):
         if memory is None:
-            raise RuntimeError("R3-A1 state contract requires measured path memory")
-        state = np.concatenate((state10, memory.snapshot())).astype(np.float32)
+            raise RuntimeError("measured path state contract requires path memory")
+        parts = [state10, memory.snapshot()]
+        if state_contract == STATE_CONTRACT_CYCLE30:
+            if cycle_memory is None:
+                raise RuntimeError("R3-A2 state contract requires cycle memory")
+            parts.append(cycle_memory.snapshot())
+        state = np.concatenate(parts).astype(np.float32)
     else:
         state = state10
     expected_dim = state_dim_for_contract(state_contract)
@@ -56,14 +65,18 @@ def _model_input(observation, *, state_contract=STATE_CONTRACT_LEGACY, memory=No
     return rgb, state, stream
 
 
-def _request(conn, observation, policy_hz, *, state_contract=STATE_CONTRACT_LEGACY, memory=None):
+def _request(conn, observation, policy_hz, *, state_contract=STATE_CONTRACT_LEGACY, memory=None, cycle_memory=None, cycle_axis=None):
     rgb, state, stream = _model_input(
-        observation, state_contract=state_contract, memory=memory)
+        observation, state_contract=state_contract, memory=memory,
+        cycle_memory=cycle_memory)
     started = time.perf_counter()
     send_arrays(conn, {
         "rgb_wrist": rgb, "state": state,
         "policy_hz": np.asarray(policy_hz, np.int32),
         "state_contract": np.frombuffer(state_contract.encode(), dtype=np.uint8),
+        "cycle_axis": (
+            np.empty((0,), dtype=np.float32)
+            if cycle_axis is None else np.asarray(cycle_axis, dtype=np.float32)),
     })
     response = receive_arrays(conn)
     elapsed = time.perf_counter() - started
@@ -74,6 +87,37 @@ def _request(conn, observation, policy_hz, *, state_contract=STATE_CONTRACT_LEGA
         raise RuntimeError(f"invalid pi0.5 actions {actions.shape}")
     return actions, state, rgb, stream, elapsed
 
+
+
+
+def _load_runtime_cycle_axis(path, state_contract):
+    if state_contract != STATE_CONTRACT_CYCLE30:
+        if path is not None:
+            raise ValueError("--cycle-protocol is only valid for the R3-A2 contract")
+        return None
+    if path is None:
+        raise ValueError("R3-A2 closed loop requires --cycle-protocol")
+    protocol = json.loads(Path(path).read_text(encoding="utf-8"))
+    expected = {
+        "state_contract": STATE_CONTRACT_CYCLE30,
+        "state_dim": 30,
+        "cycle_memory_version": CYCLE_MEMORY_VERSION,
+        "cycle_axis_calibration": CYCLE_AXIS_CALIBRATION,
+        "cycle_axis_fit_split": "train",
+        "cycle_axis_privileged_labels_used": False,
+    }
+    mismatched = {
+        key: {"expected": value, "actual": protocol.get(key)}
+        for key, value in expected.items()
+        if protocol.get(key) != value
+    }
+    if mismatched:
+        raise ValueError(f"R3-A2 runtime cycle protocol mismatch: {mismatched}")
+    axis = np.asarray(protocol.get("cycle_axis"), dtype=np.float64)
+    if (axis.shape != (3,) or not np.isfinite(axis).all()
+            or abs(float(np.linalg.norm(axis)) - 1.0) > 1e-6):
+        raise ValueError("R3-A2 runtime cycle_axis must be finite unit shape [3]")
+    return axis
 
 def _diagnostic_writer(args, policy_hz):
     if not args.diagnostics:
@@ -111,8 +155,10 @@ def main(argv=None):
     p.add_argument("--execution-horizon", type=int, default=8)
     p.add_argument("--policy-hz", type=int, choices=(12,24))
     p.add_argument("--state-contract", choices=(
-        STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24),
+        STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
+        STATE_CONTRACT_CYCLE30),
         default=STATE_CONTRACT_LEGACY)
+    p.add_argument("--cycle-protocol")
     p.add_argument("--max-fast-steps", type=int)
     p.add_argument("--time-limit-s", type=float, default=60.0)
     p.add_argument("--strict-qa", action="store_true")
@@ -137,6 +183,8 @@ def main(argv=None):
     if not np.isfinite(a.time_limit_s) or a.time_limit_s <= 0:
         raise ValueError("time_limit_s must be a positive finite value")
     policy_hz = 24 if a.policy_hz is None else int(a.policy_hz)
+    cycle_axis = _load_runtime_cycle_axis(
+        a.cycle_protocol, a.state_contract)
     if a.scene == "retrieve_card_from_deck" and policy_hz != 24:
         raise ValueError("Card pi0.5 remains fixed at 24 Hz")
     max_steps = a.max_fast_steps if a.max_fast_steps is not None else int(round(a.time_limit_s * policy_hz))
@@ -169,6 +217,7 @@ def main(argv=None):
     failure = None
     full_state_recorder = None
     path_memory = None
+    cycle_memory = None
     full_state_path = (
         Path(a.output) / "rollout_states.npz"
         if a.record_full_state else None)
@@ -178,7 +227,7 @@ def main(argv=None):
     }
     try:
         observation = env.reset()
-        if a.state_contract == STATE_CONTRACT_PROGRESS24:
+        if a.state_contract in (STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30):
             path_memory = MeasuredPathMemory()
             path_memory.reset(
                 observation["tcp_pose_world_xyzw"],
@@ -192,6 +241,17 @@ def main(argv=None):
                     timestamp)
 
             env.add_physics_frame_observer(update_path_memory)
+            if a.state_contract == STATE_CONTRACT_CYCLE30:
+                cycle_memory = CycleMemory(axis=cycle_axis)
+                cycle_memory.reset(
+                    observation["tcp_pose_world_xyzw"],
+                    observation["timestamp"])
+
+                def update_cycle_memory(_state, timestamp):
+                    cycle_memory.update(
+                        env.tcp_adapter.actual_tcp_pose(), timestamp)
+
+                env.add_physics_frame_observer(update_cycle_memory)
         if full_state_path is not None:
             full_state_recorder = FullStateRecorder(
                 env.rig.model, full_state_path)
@@ -204,7 +264,8 @@ def main(argv=None):
             width = float(observation["robot_joint_position"][7:9].sum())
             actions, state, rgb, stream, request_elapsed = _request(
                 conn, observation, policy_hz,
-                state_contract=a.state_contract, memory=path_memory)
+                state_contract=a.state_contract, memory=path_memory,
+                cycle_memory=cycle_memory, cycle_axis=cycle_axis)
             targets = target_widths = None
             if writer is not None:
                 targets, target_widths = decoded_targets(anchor, actions)

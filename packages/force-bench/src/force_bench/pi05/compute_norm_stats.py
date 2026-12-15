@@ -7,12 +7,19 @@ from pathlib import Path
 import numpy as np
 
 from .config import (ASSET_ID, ALLEN_KEY_ASSET_ID, ALLEN_KEY_ASSET_ID_12HZ,
-                     R3A1_PROGRESS24_ASSET_ID, DEFAULT_DATA, DEFAULT_MODEL_ROOT)
+                     R3A1_PROGRESS24_ASSET_ID, R3A2_CYCLE30_ASSET_ID,
+                     DEFAULT_DATA, DEFAULT_MODEL_ROOT)
 from .dataset import ContactBenchInputs, ContactBenchPi05Dataset
 from .official import activate_openpi
 from .progress_memory import (
     PROGRESS_MEMORY_VERSION, STATE_CONTRACT_LEGACY,
-    STATE_CONTRACT_PROGRESS24, state_dim_for_contract,
+    STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
+    state_dim_for_contract,
+)
+from .cycle_memory import (
+    CYCLE_MEMORY_VERSION, CYCLE_AXIS_CALIBRATION,
+    DEFAULT_SMOOTHING_WINDOW_S, DEFAULT_DIRECTION_DEADBAND_RAD,
+    DEFAULT_MIN_REVERSAL_ROTATION_RAD, calibrate_cycle_axis,
 )
 
 
@@ -52,18 +59,33 @@ def main(argv=None):
     p.add_argument("--split-manifest")
     p.add_argument("--policy-hz", type=int, choices=(12,24))
     p.add_argument("--state-contract", choices=(
-        STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24),
+        STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
+        STATE_CONTRACT_CYCLE30),
         default=STATE_CONTRACT_LEGACY)
     a = p.parse_args(argv)
     activate_openpi()
     from openpi.models import model
     from openpi.shared import normalize
     transform = ContactBenchInputs(model.ModelType.PI05)
-    dataset = ContactBenchPi05Dataset(
-        a.data, prompt=a.prompt, task=a.task,
+    dataset_kwargs = dict(
+        data_path=a.data, prompt=a.prompt, task=a.task,
         policy_hz=(a.policy_hz if a.policy_hz is not None else 24),
-        split_manifest=a.split_manifest, split="train",
-        state_contract=a.state_contract)
+        split_manifest=a.split_manifest, split="train")
+    cycle_axis = None
+    cycle_axis_report = None
+    if a.state_contract == STATE_CONTRACT_CYCLE30:
+        calibration_dataset = ContactBenchPi05Dataset(
+            **dataset_kwargs, state_contract=STATE_CONTRACT_PROGRESS24)
+        cycle_axis, cycle_axis_report = calibrate_cycle_axis([
+            np.asarray(
+                episode["action_anchor_tcp_pose_world_xyzw"][
+                    :len(episode["actions"])],
+                dtype=np.float64)
+            for episode in calibration_dataset.episodes.values()
+        ])
+    dataset = ContactBenchPi05Dataset(
+        **dataset_kwargs, state_contract=a.state_contract,
+        cycle_axis=cycle_axis)
     stats = {"state": normalize.RunningStats(),
              "actions": normalize.RunningStats()}
     for index in range(len(dataset)):
@@ -71,7 +93,9 @@ def main(argv=None):
         stats["state"].update(np.asarray(item["state"], np.float32))
         stats["actions"].update(np.asarray(item["actions"], np.float32))
     result = {key: value.get_statistics() for key, value in stats.items()}
-    asset_id = ((R3A1_PROGRESS24_ASSET_ID
+    asset_id = ((R3A2_CYCLE30_ASSET_ID
+                 if a.state_contract == STATE_CONTRACT_CYCLE30
+                 else R3A1_PROGRESS24_ASSET_ID
                  if a.state_contract == STATE_CONTRACT_PROGRESS24
                  else ALLEN_KEY_ASSET_ID if dataset.policy_hz == 24
                  else ALLEN_KEY_ASSET_ID_12HZ)
@@ -98,13 +122,41 @@ def main(argv=None):
         "state_contract": a.state_contract,
         "progress_memory_version": (
             PROGRESS_MEMORY_VERSION
-            if a.state_contract == STATE_CONTRACT_PROGRESS24 else None),
+            if a.state_contract in (
+                STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30)
+            else None),
         "progress_memory_hz": (
-            60 if a.state_contract == STATE_CONTRACT_PROGRESS24 else None),
+            60 if a.state_contract in (
+                STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30)
+            else None),
+        "cycle_memory_version": (
+            CYCLE_MEMORY_VERSION
+            if a.state_contract == STATE_CONTRACT_CYCLE30 else None),
+        "cycle_axis": (
+            None if cycle_axis is None else cycle_axis.astype(float).tolist()),
+        "cycle_axis_calibration": (
+            CYCLE_AXIS_CALIBRATION
+            if a.state_contract == STATE_CONTRACT_CYCLE30 else None),
+        "cycle_axis_fit_split": (
+            "train" if a.state_contract == STATE_CONTRACT_CYCLE30 else None),
+        "cycle_axis_privileged_labels_used": (
+            False if a.state_contract == STATE_CONTRACT_CYCLE30 else None),
+        "cycle_axis_calibration_report": cycle_axis_report,
+        "cycle_smoothing_window_s": (
+            DEFAULT_SMOOTHING_WINDOW_S
+            if a.state_contract == STATE_CONTRACT_CYCLE30 else None),
+        "cycle_direction_deadband_rad": (
+            DEFAULT_DIRECTION_DEADBAND_RAD
+            if a.state_contract == STATE_CONTRACT_CYCLE30 else None),
+        "cycle_minimum_reversal_rotation_rad": (
+            DEFAULT_MIN_REVERSAL_ROTATION_RAD
+            if a.state_contract == STATE_CONTRACT_CYCLE30 else None),
         "progress_memory_formula": (
             "initial_relative_pose+translation_path+so3_arc+"
             "signed_local_z_rotation+gripper_path"
-            if a.state_contract == STATE_CONTRACT_PROGRESS24 else None),
+            if a.state_contract in (
+                STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30)
+            else None),
     }
     write_protocol_metadata(output, protocol)
     print({

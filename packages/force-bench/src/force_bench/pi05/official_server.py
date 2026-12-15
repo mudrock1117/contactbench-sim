@@ -11,7 +11,8 @@ from .config import DEFAULT_DATA, DEFAULT_MODEL_ROOT, PROFILE_CHOICES
 from .dataset import TASK_SPECS
 from .inference import load_policy
 from .progress_memory import (
-    STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24, state_dim_for_contract,
+    STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
+    STATE_CONTRACT_CYCLE30, state_dim_for_contract,
 )
 
 
@@ -28,7 +29,8 @@ def main(argv=None):
     p.add_argument("--split-manifest")
     p.add_argument("--policy-hz", type=int, choices=(12,24))
     p.add_argument("--state-contract", choices=(
-        STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24),
+        STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
+        STATE_CONTRACT_CYCLE30),
         default=STATE_CONTRACT_LEGACY)
     a = p.parse_args(argv)
     configured_hz = int(TASK_SPECS[a.task]["policy_hz"] if a.policy_hz is None else a.policy_hz)
@@ -63,6 +65,9 @@ def main(argv=None):
                         request_hz = int(np.asarray(request["policy_hz"]).item())
                         request_contract = bytes(np.asarray(
                             request["state_contract"], np.uint8)).decode()
+                        request_cycle_axis = np.asarray(
+                            request.get("cycle_axis", np.empty((0,), np.float32)),
+                            np.float64)
                         if request_hz != configured_hz:
                             raise ValueError(
                                 f"policy_hz mismatch: server={configured_hz}, client={request_hz}")
@@ -73,6 +78,18 @@ def main(argv=None):
                                 f"expected_state_dim={state_dim_for_contract(a.state_contract)}, "
                                 f"actual_state_dim={state.shape[0] if state.ndim == 1 else state.shape}, "
                                 f"asset_id={config.data.asset_id!r}")
+                        expected_cycle_axis = config.data.cycle_axis
+                        if expected_cycle_axis is None:
+                            if request_cycle_axis.size:
+                                raise ValueError(
+                                    "cycle_axis supplied for a non-cycle state contract")
+                        elif (request_cycle_axis.shape != (3,)
+                              or not np.allclose(
+                                  request_cycle_axis,
+                                  np.asarray(expected_cycle_axis),
+                                  rtol=0.0, atol=1e-6)):
+                            raise ValueError(
+                                "cycle_axis mismatch between client and checkpoint asset")
                         if wrist.shape != (3, 240, 320):
                             raise ValueError(f"rgb_wrist has shape {wrist.shape}")
                         expected_dim = state_dim_for_contract(a.state_contract)

@@ -14,11 +14,12 @@ from .compute_norm_stats import write_protocol_metadata
 from .inference import _validate_protocol_metadata
 from .progress_memory import (
     STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
+    STATE_CONTRACT_CYCLE30,
 )
 
 
 def _training_contract(profile, config):
-    return {
+    contract = {
         "profile": str(profile),
         "task": str(config.policy_metadata["task"]),
         "asset_id": str(config.data.asset_id),
@@ -47,6 +48,26 @@ def _training_contract(profile, config):
         "optimizer_restored": False,
         "normalizer_restored": False,
     }
+    if config.policy_metadata["state_contract"] == STATE_CONTRACT_CYCLE30:
+        contract.update({
+            "cycle_memory_version":
+                config.policy_metadata["cycle_memory_version"],
+            "cycle_axis": config.policy_metadata["cycle_axis"],
+            "cycle_axis_calibration":
+                config.policy_metadata["cycle_axis_calibration"],
+            "cycle_axis_fit_split":
+                config.policy_metadata["cycle_axis_fit_split"],
+            "cycle_axis_privileged_labels_used":
+                config.policy_metadata["cycle_axis_privileged_labels_used"],
+            "cycle_smoothing_window_s":
+                config.policy_metadata["cycle_smoothing_window_s"],
+            "cycle_direction_deadband_rad":
+                config.policy_metadata["cycle_direction_deadband_rad"],
+            "cycle_minimum_reversal_rotation_rad":
+                config.policy_metadata[
+                    "cycle_minimum_reversal_rotation_rad"],
+        })
+    return contract
 
 
 def _load_and_validate_protocol(config):
@@ -186,7 +207,8 @@ def main(argv=None):
     p.add_argument("--save-interval", type=int)
     p.add_argument("--log-interval", type=int)
     p.add_argument("--state-contract", choices=(
-        STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24),
+        STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
+        STATE_CONTRACT_CYCLE30),
         default=STATE_CONTRACT_LEGACY)
     p.add_argument("--warm-start-model")
     a = p.parse_args(argv)

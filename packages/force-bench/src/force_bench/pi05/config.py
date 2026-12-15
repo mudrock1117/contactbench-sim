@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 from pathlib import Path
 import numpy as np
 
@@ -10,7 +11,13 @@ from .dataset import (
     PROMPT, TASK_SPECS, ACTION_REPRESENTATION, ACTION_HORIZON, MODEL_ACTION_DIM)
 from .progress_memory import (
     PROGRESS_MEMORY_VERSION, STATE_CONTRACT_LEGACY,
-    STATE_CONTRACT_PROGRESS24, state_dim_for_contract,
+    STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
+    state_dim_for_contract,
+)
+from .cycle_memory import (
+    CYCLE_MEMORY_VERSION, CYCLE_AXIS_CALIBRATION,
+    DEFAULT_SMOOTHING_WINDOW_S, DEFAULT_DIRECTION_DEADBAND_RAD,
+    DEFAULT_MIN_REVERSAL_ROTATION_RAD,
 )
 from .official import activate_openpi
 
@@ -20,6 +27,7 @@ ASSET_ID = "contactbench_card"
 ALLEN_KEY_ASSET_ID = "contactbench_allen_key_24hz"
 ALLEN_KEY_ASSET_ID_12HZ = "contactbench_allen_key"
 R3A1_PROGRESS24_ASSET_ID = "contactbench_allen_key_r3a1_progress24_24hz"
+R3A2_CYCLE30_ASSET_ID = "contactbench_allen_key_r3a2_cycle30_24hz"
 PROFILE_CHOICES = ("smoke", "smoke_no_ema", "smoke_lora", "paper", "paper_lora")
 SMOKE_PROFILES = frozenset(("smoke", "smoke_no_ema", "smoke_lora"))
 LORA_PROFILES = frozenset(("smoke_lora", "paper_lora"))
@@ -77,6 +85,52 @@ def _strict_model_transforms(model_config, prompt):
     return dataclasses.replace(group, inputs=inputs)
 
 
+
+
+def _asset_id(task, policy_hz, state_contract):
+    if not task.startswith("tighten_screw"):
+        return ASSET_ID
+    if state_contract == STATE_CONTRACT_CYCLE30:
+        if policy_hz != 24:
+            raise ValueError("R3-A2 cycle state contract requires 24 Hz")
+        return R3A2_CYCLE30_ASSET_ID
+    if state_contract == STATE_CONTRACT_PROGRESS24:
+        return R3A1_PROGRESS24_ASSET_ID
+    return ALLEN_KEY_ASSET_ID if policy_hz == 24 else ALLEN_KEY_ASSET_ID_12HZ
+
+
+def _load_cycle_axis(assets_dir, asset_id, state_contract):
+    if state_contract != STATE_CONTRACT_CYCLE30:
+        return None
+    path = Path(assets_dir) / asset_id / "contactbench_protocol.json"
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"R3-A2 cycle-axis protocol is required before training/inference: {path}")
+    protocol = json.loads(path.read_text(encoding="utf-8"))
+    expected = {
+        "asset_id": asset_id,
+        "state_contract": STATE_CONTRACT_CYCLE30,
+        "state_dim": 30,
+        "cycle_memory_version": CYCLE_MEMORY_VERSION,
+        "cycle_axis_calibration": CYCLE_AXIS_CALIBRATION,
+        "cycle_axis_fit_split": "train",
+        "cycle_axis_privileged_labels_used": False,
+    }
+    mismatched = {
+        key: {"expected": value, "actual": protocol.get(key)}
+        for key, value in expected.items()
+        if protocol.get(key) != value
+    }
+    if mismatched:
+        raise ValueError(f"R3-A2 cycle-axis protocol mismatch: {mismatched}")
+    axis = np.asarray(protocol.get("cycle_axis"), dtype=np.float64)
+    if axis.shape != (3,) or not np.isfinite(axis).all():
+        raise ValueError("R3-A2 protocol cycle_axis must be finite shape [3]")
+    norm = float(np.linalg.norm(axis))
+    if abs(norm - 1.0) > 1e-6:
+        raise ValueError(f"R3-A2 protocol cycle_axis must be unit length, got {norm}")
+    return tuple(float(value) for value in axis)
+
 @dataclasses.dataclass(frozen=True)
 class ContactBenchDataFactory:
     data_path: str
@@ -87,6 +141,7 @@ class ContactBenchDataFactory:
     split_manifest: str | None = None
     policy_hz: int = 24
     state_contract: str = STATE_CONTRACT_LEGACY
+    cycle_axis: tuple[float, float, float] | None = None
 
     def create(self, assets_dirs, model_config):
         stats = None
@@ -118,7 +173,7 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
                 warm_start_checkpoint=None):
     state_contract = str(state_contract)
     state_dim = state_dim_for_contract(state_contract)
-    if state_contract == STATE_CONTRACT_PROGRESS24 and task != "tighten_screw_with_allen_key_from_table":
+    if state_contract in (STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30) and task != "tighten_screw_with_allen_key_from_table":
         raise ValueError("R3-A1 progress state contract is Allen Key only")
     if warm_start_checkpoint is not None and resume:
         raise ValueError("warm start is a new experiment and cannot use --resume")
@@ -169,6 +224,10 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
     if not 0 <= warmup_steps < total_steps:
         raise ValueError("warmup_steps must be smaller than num_train_steps")
 
+    asset_id = _asset_id(task, policy_hz, state_contract)
+    assets_dir = root / "assets"
+    cycle_axis = _load_cycle_axis(assets_dir, asset_id, state_contract)
+
     model_config = pi0_config.Pi0Config(
         pi05=True, action_dim=MODEL_ACTION_DIM,
         action_horizon=ACTION_HORIZON,
@@ -185,12 +244,10 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
         data=ContactBenchDataFactory(
             data_path=str(data_path), assets_dir=str(root / "assets"),
             prompt=task_spec["prompt"], task=task,
-            asset_id=((R3A1_PROGRESS24_ASSET_ID if state_contract == STATE_CONTRACT_PROGRESS24
-                       else ALLEN_KEY_ASSET_ID if policy_hz == 24
-                       else ALLEN_KEY_ASSET_ID_12HZ)
-                      if task.startswith("tighten_screw") else ASSET_ID),
+            asset_id=asset_id,
             split_manifest=(None if split_manifest is None else str(split_manifest)),
-            policy_hz=policy_hz, state_contract=state_contract),
+            policy_hz=policy_hz, state_contract=state_contract,
+            cycle_axis=cycle_axis),
         assets_base_dir=str(root / "assets"),
         checkpoint_base_dir=str(root / "checkpoints"),
         seed=0,
@@ -235,9 +292,34 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
             "state_contract": state_contract,
             "progress_memory_version": (
                 PROGRESS_MEMORY_VERSION
-                if state_contract == STATE_CONTRACT_PROGRESS24 else None),
+                if state_contract in (
+                    STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30)
+                else None),
             "progress_memory_hz": (
-                60 if state_contract == STATE_CONTRACT_PROGRESS24 else None),
+                60 if state_contract in (
+                    STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30)
+                else None),
+            "cycle_memory_version": (
+                CYCLE_MEMORY_VERSION
+                if state_contract == STATE_CONTRACT_CYCLE30 else None),
+            "cycle_axis": (
+                None if cycle_axis is None else list(cycle_axis)),
+            "cycle_axis_calibration": (
+                CYCLE_AXIS_CALIBRATION
+                if state_contract == STATE_CONTRACT_CYCLE30 else None),
+            "cycle_axis_fit_split": (
+                "train" if state_contract == STATE_CONTRACT_CYCLE30 else None),
+            "cycle_axis_privileged_labels_used": (
+                False if state_contract == STATE_CONTRACT_CYCLE30 else None),
+            "cycle_smoothing_window_s": (
+                DEFAULT_SMOOTHING_WINDOW_S
+                if state_contract == STATE_CONTRACT_CYCLE30 else None),
+            "cycle_direction_deadband_rad": (
+                DEFAULT_DIRECTION_DEADBAND_RAD
+                if state_contract == STATE_CONTRACT_CYCLE30 else None),
+            "cycle_minimum_reversal_rotation_rad": (
+                DEFAULT_MIN_REVERSAL_ROTATION_RAD
+                if state_contract == STATE_CONTRACT_CYCLE30 else None),
             "model_init": "warm_start" if warm_start_checkpoint is not None else "pretrained_base",
             "warm_start_checkpoint": (
                 None if warm_start_checkpoint is None else str(warm_start_checkpoint)),
@@ -259,7 +341,8 @@ def install_dataset_factory(config):
             data_path, prompt=prompt, task=config.data.task,
             policy_hz=config.data.policy_hz,
             split_manifest=config.data.split_manifest, split="train",
-            state_contract=config.data.state_contract)
+            state_contract=config.data.state_contract,
+            cycle_axis=config.data.cycle_axis)
 
     data_loader.create_torch_dataset = create_torch_dataset
     return config

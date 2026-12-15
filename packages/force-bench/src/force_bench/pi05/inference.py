@@ -6,11 +6,17 @@ from pathlib import Path
 import numpy as np
 
 from .config import (ASSET_ID, ALLEN_KEY_ASSET_ID, ALLEN_KEY_ASSET_ID_12HZ,
-                     R3A1_PROGRESS24_ASSET_ID,
+                     R3A1_PROGRESS24_ASSET_ID, R3A2_CYCLE30_ASSET_ID,
                      DEFAULT_DATA, DEFAULT_MODEL_ROOT, make_config)
 from .progress_memory import (
     PROGRESS_MEMORY_VERSION, STATE_CONTRACT_LEGACY,
-    STATE_CONTRACT_PROGRESS24, state_dim_for_contract,
+    STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
+    state_dim_for_contract,
+)
+from .cycle_memory import (
+    CYCLE_MEMORY_VERSION, CYCLE_AXIS_CALIBRATION,
+    DEFAULT_SMOOTHING_WINDOW_S, DEFAULT_DIRECTION_DEADBAND_RAD,
+    DEFAULT_MIN_REVERSAL_ROTATION_RAD,
 )
 from .official import activate_openpi
 
@@ -42,9 +48,21 @@ def _validate_protocol_metadata(
             or "state_contract" in protocol or "state_dim" in protocol):
         expected["state_dim"] = state_dim_for_contract(expected_state_contract)
         expected["state_contract"] = expected_state_contract
-    if expected_state_contract == STATE_CONTRACT_PROGRESS24:
+    if expected_state_contract in (
+            STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30):
         expected["progress_memory_version"] = PROGRESS_MEMORY_VERSION
         expected["progress_memory_hz"] = 60
+    if expected_state_contract == STATE_CONTRACT_CYCLE30:
+        expected.update({
+            "cycle_memory_version": CYCLE_MEMORY_VERSION,
+            "cycle_axis_calibration": CYCLE_AXIS_CALIBRATION,
+            "cycle_axis_fit_split": "train",
+            "cycle_axis_privileged_labels_used": False,
+            "cycle_smoothing_window_s": DEFAULT_SMOOTHING_WINDOW_S,
+            "cycle_direction_deadband_rad": DEFAULT_DIRECTION_DEADBAND_RAD,
+            "cycle_minimum_reversal_rotation_rad":
+                DEFAULT_MIN_REVERSAL_ROTATION_RAD,
+        })
     if expected_task is not None:
         expected["task"] = str(expected_task)
     missing = sorted(set(expected) - set(protocol))
@@ -61,6 +79,12 @@ def _validate_protocol_metadata(
         raise ValueError(
             f"normalization protocol metadata mismatch: {mismatched}"
         )
+    if expected_state_contract == STATE_CONTRACT_CYCLE30:
+        axis = np.asarray(protocol.get("cycle_axis"), dtype=np.float64)
+        if (axis.shape != (3,) or not np.isfinite(axis).all()
+                or abs(float(np.linalg.norm(axis)) - 1.0) > 1e-6):
+            raise ValueError(
+                "normalization protocol cycle_axis must be finite unit shape [3]")
     identity = protocol.get("dataset_identity")
     if not isinstance(identity, str) or not identity:
         raise ValueError(
@@ -145,7 +169,9 @@ def load_policy(config_profile, checkpoint, *, device=None,
         model_root=model_root, task=task, split_manifest=split_manifest,
         policy_hz=policy_hz, state_contract=state_contract)
     resolved_hz = int(config.policy_metadata["policy_hz"])
-    asset_id = ((R3A1_PROGRESS24_ASSET_ID
+    asset_id = ((R3A2_CYCLE30_ASSET_ID
+                 if state_contract == STATE_CONTRACT_CYCLE30
+                 else R3A1_PROGRESS24_ASSET_ID
                  if state_contract == STATE_CONTRACT_PROGRESS24
                  else ALLEN_KEY_ASSET_ID if resolved_hz == 24
                  else ALLEN_KEY_ASSET_ID_12HZ)
