@@ -16,7 +16,7 @@ from .cycle_memory import (
 )
 from .progress_memory import _so3_log
 
-QUALIFIED_CYCLE_MEMORY_VERSION = "qualified_proprioceptive_cycle_memory_v1"
+QUALIFIED_CYCLE_MEMORY_VERSION = "qualified_proprioceptive_cycle_memory_v2"
 QUALIFIED_CYCLE_MEMORY_DIM = 7
 QUALIFICATION_CALIBRATION_VERSION = "train_robust_positive_segments_v1"
 
@@ -35,7 +35,7 @@ def _validate_calibration(calibration):
     if not isinstance(calibration, dict):
         raise ValueError("qualified cycle calibration must be a mapping")
     required = {
-        "version", "fit_split", "privileged_labels_used", "validation_refit",
+        "version", "memory_version", "fit_split", "privileged_labels_used", "validation_refit",
         "seed35_read", "cycle_axis", "reference_positive_rotation_rad",
         "reference_effective_stroke_scale", "positive_rotation",
         "positive_arc", "segmenter",
@@ -45,6 +45,8 @@ def _validate_calibration(calibration):
         raise ValueError(f"qualified cycle calibration missing {sorted(missing)}")
     if calibration["version"] != QUALIFICATION_CALIBRATION_VERSION:
         raise ValueError("qualified cycle calibration version mismatch")
+    if calibration["memory_version"] != QUALIFIED_CYCLE_MEMORY_VERSION:
+        raise ValueError("qualified cycle memory version mismatch")
     if calibration["fit_split"] != "train":
         raise ValueError("qualified cycle calibration must be train-fitted")
     if calibration["privileged_labels_used"] is not False:
@@ -327,10 +329,20 @@ class QualifiedCycleMemory:
 
     @property
     def current_completion(self):
-        return float(np.clip(
-            max(self._tracker._segment_signed, 0.0)
-            / float(self.calibration["reference_positive_rotation_rad"]),
-            0.0, 1.0))
+        """Qualified completion of the current causal positive stroke.
+
+        This is an instantaneous state feature only.  Completed-segment
+        qualification and cumulative progress do not depend on it.
+        """
+        if self._tracker._direction <= 0:
+            return 0.0
+        signed = max(float(self._tracker._segment_signed), 0.0)
+        median = float(self.calibration["positive_rotation"]["median"])
+        scale = float(self.calibration["positive_rotation"]["scale"])
+        base = float(np.clip(signed / median, 0.0, 1.0))
+        overshoot = max(signed - median, 0.0) / scale
+        plausibility = float(np.exp(-0.5 * overshoot * overshoot))
+        return float(np.clip(base * plausibility, 0.0, 1.0))
 
     def snapshot(self):
         output = np.r_[

@@ -15,6 +15,7 @@ from force_bench.pi05.qualified_cycle_memory import (
     build_qualified_cycle_memory,
     calibrate_qualified_cycle_memory,
     qualification_score,
+    QUALIFIED_CYCLE_MEMORY_VERSION,
 )
 
 
@@ -208,3 +209,59 @@ def test_matrix_pose_adapter_rejects_malformed_and_nonfinite():
     nonfinite[0, 0, 0] = np.nan
     with pytest.raises(ValueError, match="finite"):
         _canonical_tcp_poses(nonfinite)
+
+
+def test_current_completion_is_directional_monotonic_then_overshoot_qualified():
+    poses, times = _trajectory(cycles=4)
+    calibration = calibrate_qualified_cycle_memory([poses], [times])
+    memory = QualifiedCycleMemory(calibration)
+    memory.reset(poses[0], times[0])
+    median = float(calibration["positive_rotation"]["median"])
+    scale = float(calibration["positive_rotation"]["scale"])
+
+    memory._tracker._direction = -1
+    memory._tracker._segment_signed = -median
+    assert memory.current_completion == 0.0
+
+    memory._tracker._direction = 1
+    memory._tracker._segment_signed = 0.20 * median
+    early = memory.current_completion
+    memory._tracker._segment_signed = 0.60 * median
+    later = memory.current_completion
+    assert 0.0 < early < later < 1.0
+
+    memory._tracker._segment_signed = median
+    assert memory.current_completion == pytest.approx(1.0)
+
+    memory._tracker._segment_signed = median + 4.0 * scale
+    overshoot = memory.current_completion
+    assert 0.0 <= overshoot < 0.01
+    assert np.isfinite(overshoot)
+    assert QUALIFIED_CYCLE_MEMORY_VERSION == (
+        "qualified_proprioceptive_cycle_memory_v2")
+
+
+def test_completion_observation_does_not_change_completed_qualification():
+    poses, times = _trajectory(cycles=5)
+    calibration = calibrate_qualified_cycle_memory([poses], [times])
+    observed = QualifiedCycleMemory(copy.deepcopy(calibration))
+    baseline = QualifiedCycleMemory(copy.deepcopy(calibration))
+    observed_rows = []
+    baseline_rows = []
+    for pose, timestamp in zip(poses, times):
+        observed_rows.append(observed.update(pose, timestamp))
+        _ = observed.current_completion
+        baseline_rows.append(baseline.update(pose, timestamp))
+    assert observed.events == baseline.events
+    assert observed.effective_stroke_sum == baseline.effective_stroke_sum
+    assert observed.qualified_progress == baseline.qualified_progress
+    np.testing.assert_array_equal(
+        np.asarray(observed_rows)[:, 5], np.asarray(baseline_rows)[:, 5])
+
+
+def test_v1_calibration_cannot_be_silently_used_as_v2():
+    poses, times = _trajectory(cycles=3)
+    calibration = calibrate_qualified_cycle_memory([poses], [times])
+    calibration["memory_version"] = "qualified_proprioceptive_cycle_memory_v1"
+    with pytest.raises(ValueError, match="memory version mismatch"):
+        QualifiedCycleMemory(calibration)

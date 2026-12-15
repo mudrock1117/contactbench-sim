@@ -203,6 +203,14 @@ def main(argv=None):
         "state_contract":
             "relative_eef_10d_measured_path_qualified_cycle_31d",
         "state_dim": 31,
+        "current_completion_semantics": (
+            "qualified causal positive-stroke completion; overshoot beyond "
+            "the train positive-rotation median is downweighted by its "
+            "train robust scale"),
+        "segment_signed_rotation_semantics": (
+            "R3-A3 tracker segment boundaries include causal reversal "
+            "confirmation and are not numerically interchangeable with "
+            "legacy R3-A2 diagnostic displacement"),
         "calibration": calibration,
         "train_episode_summary":
             _summary(train_poses, train_times, train_ids, calibration),
