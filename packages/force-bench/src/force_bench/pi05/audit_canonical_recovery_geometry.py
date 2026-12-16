@@ -249,7 +249,7 @@ def first_clear_separation_phase(values, envelope, *, consecutive=3):
     return None
 
 
-def _episode_segments(dataset, calibration, negative_reference):
+def select_expert_canonical_recoveries(dataset, calibration, negative_reference):
     axis = np.asarray(calibration["cycle_axis"], np.float64)
     rows = []
     for episode_id, episode in dataset.episodes.items():
@@ -294,6 +294,80 @@ def _episode_segments(dataset, calibration, negative_reference):
                     poses[start:end + 1], times[start:end + 1], axis),
             })
     return rows
+
+
+
+def build_rollout_segment_records(poses, times, calibration, negative_reference):
+    """Extract every frozen A3 segment without expert-geometry filtering."""
+    axis = np.asarray(calibration["cycle_axis"], np.float64)
+    slices = extract_segment_slices(
+        poses, times, axis, calibration["segmenter"])
+    rows = []
+    for index, segment in enumerate(slices):
+        start, end = segment["start_index"], segment["end_index"]
+        frames = _trajectory_frames(
+            poses[start:end + 1], axis, negative_reference, poses[0])
+        rows.append({
+            "segment_index": int(index),
+            "start_index": int(start),
+            "end_index": int(end),
+            "start_timestamp": float(times[start]),
+            "end_timestamp": float(times[end]),
+            "direction": int(segment["event"]["direction"]),
+            "qualification_report_only": float(
+                qualification_score(segment["event"], calibration)),
+            "event": dict(segment["event"]),
+            "frames": frames,
+            "resampled": _resample_frames(frames, PHASE_GRID),
+            "endpoint_geometry": segment_geometry(
+                poses[start:end + 1], times[start:end + 1], axis),
+        })
+    return rows
+
+
+def select_rollout_post_tightening_recoveries(records, times, screw):
+    """Select cycle-role negative recoveries; screw is report-only grouping."""
+    if screw is None:
+        raise ValueError(
+            "rollout screw_angle_rad is required for report-only S/F grouping")
+    screw = np.asarray(screw, np.float64)
+    if screw.shape != (len(times),) or not np.isfinite(screw).all():
+        raise ValueError("rollout screw_angle_rad must be finite and aligned")
+    effective_positive_seen = False
+    selected = []
+    excluded_initial = 0
+    excluded_terminal = 0
+    for index, record in enumerate(records):
+        if record["direction"] > 0:
+            delta = float(
+                screw[record["end_index"]] - screw[record["start_index"]])
+            record["positive_screw_delta_rad_report_only"] = delta
+            if delta > 0.10:
+                effective_positive_seen = True
+            continue
+        if record["direction"] >= 0:
+            continue
+        if not effective_positive_seen:
+            excluded_initial += 1
+            continue
+        following = next((
+            candidate for candidate in records[index + 1:]
+            if candidate["direction"] > 0), None)
+        if following is None:
+            excluded_terminal += 1
+            continue
+        delta = float(
+            screw[following["end_index"]] - screw[record["end_index"]])
+        record["following_positive_end_timestamp"] = float(
+            following["end_timestamp"])
+        record["following_positive_screw_delta_rad_report_only"] = delta
+        record["group_report_only"] = "S" if delta > 0.10 else "F"
+        selected.append(record)
+    return selected, {
+        "rollout_post_tightening_negative_count": len(selected),
+        "excluded_initial_count": int(excluded_initial),
+        "excluded_terminal_count": int(excluded_terminal),
+    }
 
 
 def _serialize_record(record, canonical):
@@ -381,6 +455,12 @@ def _feasibility(train_records, validation_records, successful, failed, canonica
     return results
 
 
+def feasibility_gate_status(failed_records, recommendation):
+    if not failed_records:
+        return "INVALID"
+    return "PASS" if recommendation.get("candidate") is not None else "FAIL"
+
+
 def main(argv=None):
     from .dataset import ContactBenchPi05Dataset
     parser = argparse.ArgumentParser()
@@ -418,9 +498,9 @@ def main(argv=None):
         train_poses, train_times, positive)
     negative_reference = float(
         negative["negative_rotation_magnitude"]["median"])
-    expert_train = _episode_segments(
+    expert_train = select_expert_canonical_recoveries(
         train, positive, negative_reference)
-    expert_validation = _episode_segments(
+    expert_validation = select_expert_canonical_recoveries(
         validation, positive, negative_reference)
     canonical_inputs = [row["resampled"] for row in expert_train]
     canonical = build_canonical_trajectory(canonical_inputs)
@@ -430,28 +510,10 @@ def main(argv=None):
         rollout_poses = _canonical_tcp_poses(data["tcp_world"])
         screw = (np.asarray(data["screw_angle_rad"], np.float64)
                  if "screw_angle_rad" in data else None)
-    class RolloutDataset:
-        episodes = {"rollout": {
-            "actions": np.zeros((len(rollout_poses), 1)),
-            "action_anchor_tcp_pose_world_xyzw": rollout_poses,
-            "timestamps": rollout_times,
-        }}
-    rollout = _episode_segments(
-        RolloutDataset(), positive, negative_reference)
-    for index, record in enumerate(rollout):
-        delta = None
-        if screw is not None:
-            # The next positive segment end is the end of the following
-            # frozen segment; screw is report-only and never enters geometry.
-            end_index = int(np.searchsorted(
-                rollout_times, record["end_timestamp"], side="right") - 1)
-            next_end = int(np.searchsorted(
-                rollout_times, record["following_positive_end_timestamp"],
-                side="right") - 1)
-            delta = float(screw[next_end] - screw[end_index])
-        record["following_positive_screw_delta_rad_report_only"] = delta
-        record["group_report_only"] = (
-            None if delta is None else "S" if delta > 0.10 else "F")
+    rollout_all = build_rollout_segment_records(
+        rollout_poses, rollout_times, positive, negative_reference)
+    rollout, selection_summary = select_rollout_post_tightening_recoveries(
+        rollout_all, rollout_times, screw)
     successful = [row for row in rollout if row["group_report_only"] == "S"]
     failed = [row for row in rollout if row["group_report_only"] == "F"]
     results = {
@@ -496,6 +558,15 @@ def main(argv=None):
              "abs(current negative signed rotation) divided by the "
              "train reference negative rotation")}
     )
+    selection_valid = bool(failed)
+    if not selection_valid:
+        recommendation = {
+            "candidate": None,
+            "reason": "no failed post-tightening recovery samples were selected",
+            "causal_definition": None,
+            "reference": None,
+        }
+
     focus = {}
     for name, interval in (
             ("successful_8p88_12p03", (8.88, 12.03)),
@@ -504,9 +575,12 @@ def main(argv=None):
             (max(0.0, min(row["end_timestamp"], interval[1])
                  - max(row["start_timestamp"], interval[0])), row)
             for row in rollout]
-        overlap, row = max(candidates, key=lambda item: item[0])
-        focus[name] = (
-            None if overlap <= 0 else _serialize_record(row, canonical))
+        if not candidates:
+            focus[name] = None
+        else:
+            overlap, row = max(candidates, key=lambda item: item[0])
+            focus[name] = (
+                None if overlap <= 0 else _serialize_record(row, canonical))
 
     report = {
         "fit_split": "train",
@@ -517,6 +591,7 @@ def main(argv=None):
         "privileged_task_state_used_for_geometry": False,
         "privileged_task_state_used_for_grouping_report_only": screw is not None,
         "canonical_negative_recovery_count": len(expert_train),
+        "rollout_selection_summary": selection_summary,
         "canonical_representation": {
             "points": int(len(PHASE_GRID)),
             "translation": "per-phase median/MAD in local and initial-TCP frames",
@@ -540,8 +615,8 @@ def main(argv=None):
             "PASS" if feasible["translation"] else "FAIL"),
         "R3_C2_COMBINED_FEASIBLE": (
             "PASS" if feasible["combined"] else "FAIL"),
-        "R3_C2_FEASIBILITY_GATE": (
-            "PASS" if recommendation["candidate"] is not None else "FAIL"),
+        "R3_C2_FEASIBILITY_GATE": feasibility_gate_status(
+            failed, recommendation),
         "candidate_evidence": results,
         "NEXT_STATE_RECOMMENDATION": recommendation,
         "TRAIN_R3_C2": "NO",
@@ -554,8 +629,21 @@ def main(argv=None):
         encoding="utf-8")
     summary = {
         "expert_validation_geometry_count": len(expert_validation),
+        **selection_summary,
         "successful_canonical_recovery_count": len(successful),
         "failed_canonical_recovery_count": len(failed),
+        "selected_rollout_segments": [{
+            "segment_index": row["segment_index"],
+            "start_timestamp": row["start_timestamp"],
+            "end_timestamp": row["end_timestamp"],
+            "direction": row["direction"],
+            "following_positive_screw_delta_rad_report_only":
+                row["following_positive_screw_delta_rad_report_only"],
+            "group_report_only": row["group_report_only"],
+        } for row in rollout],
+        "selection_error": (
+            None if selection_valid else
+            "no failed post-tightening recovery samples were selected"),
         "first_separation_phase": {
             reference: {
                 name: row["failed_first_clear_separation_phase"]

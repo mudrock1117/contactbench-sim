@@ -9,6 +9,12 @@ from force_bench.pi05.audit_canonical_recovery_geometry import (
     causal_phase_proxy,
     interpolate_pose_trajectory,
     orientation_error_rad,
+    feasibility_gate_status,
+    select_expert_canonical_recoveries,
+    select_rollout_post_tightening_recoveries,
+)
+from force_bench.pi05.qualified_cycle_memory import (
+    calibrate_qualified_cycle_memory,
 )
 
 
@@ -112,3 +118,94 @@ def test_geometry_helpers_accept_only_pose_axis_and_train_reference():
         "poses", "axis", "reference_negative_rotation_rad", "cycle_anchor"}
     for key in first:
         np.testing.assert_array_equal(first[key], second[key])
+
+
+def _rollout_record(index, direction, start, end, qualification=0.0):
+    return {
+        "segment_index": index,
+        "direction": direction,
+        "start_index": start,
+        "end_index": end,
+        "start_timestamp": float(start),
+        "end_timestamp": float(end),
+        "qualification_report_only": qualification,
+    }
+
+
+def test_rollout_selector_keeps_low_qualification_success_and_failure():
+    records = [
+        _rollout_record(0, -1, 0, 1, qualification=0.0),
+        _rollout_record(1, 1, 1, 3, qualification=0.9),
+        _rollout_record(2, -1, 3, 5, qualification=0.0),
+        _rollout_record(3, 1, 5, 7, qualification=0.0),
+        _rollout_record(4, -1, 7, 9, qualification=0.0),
+        _rollout_record(5, 1, 9, 11, qualification=0.0),
+        _rollout_record(6, -1, 11, 13, qualification=0.0),
+    ]
+    times = np.arange(14, dtype=np.float64)
+    screw = np.array([
+        0.0, 0.0, 0.15, 0.20, 0.20, 0.20, 0.35,
+        0.50, 0.50, 0.50, 0.51, 0.52, 0.52, 0.52,
+    ])
+    selected, summary = select_rollout_post_tightening_recoveries(
+        records, times, screw)
+    assert [row["segment_index"] for row in selected] == [2, 4]
+    assert [row["group_report_only"] for row in selected] == ["S", "F"]
+    assert all(row["qualification_report_only"] == 0.0 for row in selected)
+    assert summary == {
+        "rollout_post_tightening_negative_count": 2,
+        "excluded_initial_count": 1,
+        "excluded_terminal_count": 1,
+    }
+
+
+def test_screw_is_only_report_grouping_and_does_not_change_geometry_payload():
+    records = [
+        _rollout_record(0, 1, 0, 2),
+        _rollout_record(1, -1, 2, 4),
+        _rollout_record(2, 1, 4, 6),
+    ]
+    times = np.arange(7, dtype=np.float64)
+    successful, _ = select_rollout_post_tightening_recoveries(
+        [dict(row) for row in records], times,
+        np.array([0, 0.1, 0.2, 0.2, 0.2, 0.3, 0.5]))
+    failed, _ = select_rollout_post_tightening_recoveries(
+        [dict(row) for row in records], times,
+        np.array([0, 0.1, 0.2, 0.2, 0.2, 0.205, 0.21]))
+    assert successful[0]["group_report_only"] == "S"
+    assert failed[0]["group_report_only"] == "F"
+    protected = {
+        "segment_index", "direction", "start_index", "end_index",
+        "start_timestamp", "end_timestamp", "qualification_report_only",
+    }
+    assert {key: successful[0][key] for key in protected} == {
+        key: failed[0][key] for key in protected}
+
+
+def test_empty_failed_selection_is_invalid_not_fail():
+    assert feasibility_gate_status([], {"candidate": None}) == "INVALID"
+    assert feasibility_gate_status(
+        [{"group_report_only": "F"}], {"candidate": None}) == "FAIL"
+
+
+def test_expert_selector_keeps_frozen_qualification_role_rule():
+    angles = [0.0]
+    for _ in range(4):
+        angles.extend(np.linspace(angles[-1], angles[-1] + 1.5, 31)[1:])
+        angles.extend(np.linspace(angles[-1], angles[-1] - 1.5, 31)[1:])
+    poses = np.stack([_pose_x(angle) for angle in angles])
+    times = np.arange(len(poses), dtype=np.float64) / 60.0
+    calibration = calibrate_qualified_cycle_memory([poses], [times])
+
+    class Dataset:
+        episodes = {"expert": {
+            "actions": np.zeros((len(poses), 1), np.float32),
+            "action_anchor_tcp_pose_world_xyzw": poses,
+            "timestamps": times,
+        }}
+
+    rows = select_expert_canonical_recoveries(
+        Dataset(), calibration, 1.5)
+    assert rows
+    assert all(row["event"]["direction"] < 0 for row in rows)
+    assert all("following_positive_end_timestamp" in row for row in rows)
