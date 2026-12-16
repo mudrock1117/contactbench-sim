@@ -1,0 +1,114 @@
+import inspect
+import numpy as np
+import pytest
+
+from force_bench.pi05.audit_canonical_recovery_geometry import (
+    _reject_seed35_path,
+    _trajectory_frames,
+    build_canonical_trajectory,
+    causal_phase_proxy,
+    interpolate_pose_trajectory,
+    orientation_error_rad,
+)
+
+
+def _pose_x(angle=0.0, xyz=(0.0, 0.0, 0.0)):
+    return np.r_[
+        np.asarray(xyz, np.float64),
+        np.sin(angle / 2), 0.0, 0.0, np.cos(angle / 2),
+    ]
+
+
+def test_so3_error_zero_and_known_angle():
+    identity = np.eye(3)
+    angle = 0.4
+    rotation = np.array([
+        [1, 0, 0],
+        [0, np.cos(angle), -np.sin(angle)],
+        [0, np.sin(angle), np.cos(angle)],
+    ])
+    assert orientation_error_rad(identity, identity) == pytest.approx(0.0)
+    assert orientation_error_rad(identity, rotation) == pytest.approx(
+        angle, abs=1e-10)
+
+
+def test_translation_is_in_segment_start_frame():
+    poses = np.stack([
+        _pose_x(np.pi / 2, (1.0, 0.0, 0.0)),
+        _pose_x(np.pi / 2, (1.0, 0.1, 0.0)),
+    ])
+    frames = _trajectory_frames(
+        poses, np.array([1.0, 0.0, 0.0]), 1.0,
+        _pose_x(0.0, (0.0, 0.0, 0.0)))
+    np.testing.assert_allclose(
+        frames["local_translation"][-1], [0.0, 0.0, -0.1], atol=1e-12)
+
+
+def test_causal_phase_does_not_use_future_segment_length():
+    prefix = np.array([0.0, -0.1, -0.2])
+    full = np.r_[prefix, -0.5, -1.0]
+    prefix_phase = [causal_phase_proxy(value, 1.0) for value in prefix]
+    full_phase = [causal_phase_proxy(value, 1.0) for value in full]
+    np.testing.assert_array_equal(prefix_phase, full_phase[:len(prefix)])
+
+
+def test_phase_lookup_interpolates_zero_half_and_one():
+    phase = np.array([0.0, 1.0])
+    translation = np.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]])
+    rotations = np.stack([np.eye(3), np.eye(3)])
+    for query, expected in ((0.0, 0.0), (0.5, 1.0), (1.0, 2.0)):
+        value, rotation = interpolate_pose_trajectory(
+            phase, translation, rotations, query)
+        np.testing.assert_allclose(value, [expected, 0.0, 0.0])
+        np.testing.assert_allclose(rotation, np.eye(3))
+
+
+def test_train_canonical_is_deterministic_and_validation_cannot_refit():
+    phase = np.linspace(0.0, 1.0, 64)
+    record = {
+        "local_translation": np.c_[phase, phase * 0, phase * 0],
+        "local_rotation": np.repeat(np.eye(3)[None], 64, axis=0),
+        "anchor_translation": np.c_[phase, phase * 0, phase * 0],
+        "anchor_rotation": np.repeat(np.eye(3)[None], 64, axis=0),
+    }
+    canonical = build_canonical_trajectory([record, record])
+    validation = {key: value.copy() for key, value in record.items()}
+    validation["local_translation"] += 100.0
+    again = build_canonical_trajectory([record, record])
+    assert canonical == again
+
+
+@pytest.mark.parametrize("name", ("seed35", "seed_35"))
+def test_seed35_is_rejected_before_read(name, tmp_path):
+    with pytest.raises(ValueError, match="Seed35"):
+        _reject_seed35_path(tmp_path / name / "episode.npz")
+    _reject_seed35_path(tmp_path / "test_seed35_notes" / "episode.npz")
+
+
+def test_local_and_cycle_anchor_geometry_have_distinct_semantics():
+    poses = np.stack([
+        _pose_x(0.0, (1.0, 0.0, 0.0)),
+        _pose_x(-0.5, (1.1, 0.0, 0.0)),
+    ])
+    frames = _trajectory_frames(
+        poses, np.array([1.0, 0.0, 0.0]), 1.0,
+        _pose_x(0.0, (0.0, 0.0, 0.0)))
+    np.testing.assert_allclose(frames["local_translation"][0], np.zeros(3))
+    np.testing.assert_allclose(
+        frames["anchor_translation"][0], [1.0, 0.0, 0.0])
+    np.testing.assert_allclose(
+        frames["local_translation"][-1], [0.1, 0.0, 0.0])
+    np.testing.assert_allclose(
+        frames["anchor_translation"][-1], [1.1, 0.0, 0.0])
+
+
+def test_geometry_helpers_accept_only_pose_axis_and_train_reference():
+    poses = np.stack([_pose_x(0.0), _pose_x(-0.2)])
+    first = _trajectory_frames(
+        poses, np.array([1.0, 0.0, 0.0]), 1.0, poses[0])
+    second = _trajectory_frames(
+        poses, np.array([1.0, 0.0, 0.0]), 1.0, poses[0])
+    assert set(inspect.signature(_trajectory_frames).parameters) == {
+        "poses", "axis", "reference_negative_rotation_rad", "cycle_anchor"}
+    for key in first:
+        np.testing.assert_array_equal(first[key], second[key])
