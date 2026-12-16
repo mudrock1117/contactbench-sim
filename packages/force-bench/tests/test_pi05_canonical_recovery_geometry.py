@@ -10,6 +10,10 @@ from force_bench.pi05.audit_canonical_recovery_geometry import (
     interpolate_pose_trajectory,
     orientation_error_rad,
     feasibility_gate_status,
+    first_clear_separation_index,
+    geometry_errors,
+    phase_proxy_sanity_record,
+    phase_proxy_sanity_status,
     select_expert_canonical_recoveries,
     select_rollout_post_tightening_recoveries,
 )
@@ -209,3 +213,68 @@ def test_expert_selector_keeps_frozen_qualification_role_rule():
     assert rows
     assert all(row["event"]["direction"] < 0 for row in rows)
     assert all("following_positive_end_timestamp" in row for row in rows)
+
+
+def _flat_sanity_fixture():
+    phase = np.linspace(0.0, 1.0, 64)
+    rotation = np.repeat(np.eye(3)[None], 64, axis=0)
+    resampled = {
+        "local_translation": np.zeros((64, 3)),
+        "local_rotation": rotation.copy(),
+        "anchor_translation": np.zeros((64, 3)),
+        "anchor_rotation": rotation.copy(),
+    }
+    canonical = build_canonical_trajectory([resampled, resampled])
+    record = {
+        "segment_index": 2,
+        "group_report_only": "S",
+        "start_timestamp": 0.0,
+        "end_timestamp": 1.0,
+        "_timestamps": phase.copy(),
+        "frames": {
+            "phase": phase.copy(),
+            "signed": -phase.copy(),
+            "dominant_abs": phase.copy(),
+            "so3_arc": phase.copy(),
+        },
+        "resampled": resampled,
+    }
+    return record, canonical, [{"resampled": resampled}, {"resampled": resampled}]
+
+
+def test_successful_no_separation_is_null_and_checkpoints_remain_available():
+    record, canonical, train = _flat_sanity_fixture()
+    sanity = phase_proxy_sanity_record(record, canonical, train)
+    assert sanity["first_translation_separation"]["local"] is None
+    assert sanity["first_translation_separation"]["anchor"] is None
+    assert len(sanity["phase_checkpoints"]) == 4
+
+
+def test_phase_proxy_sanity_pass_fail_and_inconclusive_rules():
+    def row(phase, elapsed, arc):
+        return {"first_translation_separation": {"anchor": {
+            "causal_rotation_phase": phase,
+            "elapsed_segment_fraction_report_only": elapsed,
+            "so3_arc_fraction_of_final_segment_report_only": arc,
+        }}}
+    assert phase_proxy_sanity_status([row(0.1, 0.2, 0.25)]) == "PASS"
+    assert phase_proxy_sanity_status([row(0.05, 0.6, 0.2)]) == "FAIL"
+    assert phase_proxy_sanity_status([row(0.2, 0.4, 0.4)]) == "INCONCLUSIVE"
+    assert phase_proxy_sanity_status([]) == "INCONCLUSIVE"
+
+
+def test_future_segment_totals_are_report_only_and_do_not_change_candidate():
+    record, canonical, _ = _flat_sanity_fixture()
+    before = geometry_errors(record["resampled"], canonical, "anchor")
+    record["_timestamps"][-1] = 1000.0
+    record["frames"]["so3_arc"][-1] = 1000.0
+    record["frames"]["dominant_abs"][-1] = 1000.0
+    after = geometry_errors(record["resampled"], canonical, "anchor")
+    assert before == after
+
+
+def test_first_clear_separation_none_for_in_envelope_sequence():
+    values = np.array([0.1, 0.2, 0.3])
+    envelope = np.array([0.2, 0.2, 0.4])
+    assert first_clear_separation_index(
+        values, envelope, consecutive=3) is None

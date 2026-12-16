@@ -102,13 +102,14 @@ def _trajectory_frames(poses, axis, reference_negative_rotation_rad, cycle_ancho
     transforms = np.stack([pose_xyzw_to_matrix(pose) for pose in poses])
     axis = np.asarray(axis, np.float64)
     axis = axis / np.linalg.norm(axis)
-    increments = np.asarray([
-        float(np.dot(
-            _so3_log(transforms[i, :3, :3].T @ transforms[i + 1, :3, :3]),
-            axis))
+    rotvecs = np.asarray([
+        _so3_log(transforms[i, :3, :3].T @ transforms[i + 1, :3, :3])
         for i in range(len(transforms) - 1)
     ])
+    increments = rotvecs @ axis
     signed = np.r_[0.0, np.cumsum(increments)]
+    dominant_abs = np.r_[0.0, np.cumsum(np.abs(increments))]
+    so3_arc = np.r_[0.0, np.cumsum(np.linalg.norm(rotvecs, axis=1))]
     phase = np.asarray([
         causal_phase_proxy(value, reference_negative_rotation_rad)
         for value in signed
@@ -130,6 +131,8 @@ def _trajectory_frames(poses, axis, reference_negative_rotation_rad, cycle_ancho
     return {
         "phase": phase,
         "signed": signed,
+        "dominant_abs": dominant_abs,
+        "so3_arc": so3_arc,
         "local_translation": local_t,
         "local_rotation": local_r,
         "anchor_translation": anchor_t,
@@ -249,6 +252,114 @@ def first_clear_separation_phase(values, envelope, *, consecutive=3):
     return None
 
 
+def first_clear_separation_index(values, envelope, *, consecutive=3):
+    values = np.asarray(values, np.float64)
+    envelope = np.asarray(envelope, np.float64)
+    if values.shape != envelope.shape:
+        raise ValueError("values and envelope must have equal shape")
+    exceed = values > envelope
+    for start in range(0, len(exceed) - consecutive + 1):
+        if bool(np.all(exceed[start:start + consecutive])):
+            return int(start)
+    return None
+
+
+def _phase_checkpoint(record, canonical, train_records, phase):
+    local = geometry_errors(record["resampled"], canonical, "local")
+    anchor = geometry_errors(record["resampled"], canonical, "anchor")
+    local_envelope = _metric_envelopes(
+        train_records, canonical, "local")["translation"]
+    anchor_envelope = _metric_envelopes(
+        train_records, canonical, "anchor")["translation"]
+    grid_index = int(np.argmin(np.abs(PHASE_GRID - float(phase))))
+    observed_phase = _monotonic_phase(record["frames"]["phase"])
+    observed_index = int(np.searchsorted(
+        observed_phase, PHASE_GRID[grid_index], side="left"))
+    observed_index = min(observed_index, len(observed_phase) - 1)
+    timestamps = np.asarray(record["_timestamps"], np.float64)
+    elapsed = float(timestamps[observed_index] - timestamps[0])
+    duration = float(timestamps[-1] - timestamps[0])
+    final_so3 = float(record["frames"]["so3_arc"][-1])
+    final_abs = float(record["frames"]["dominant_abs"][-1])
+    return {
+        "segment_index": int(record["segment_index"]),
+        "group_report_only": record.get("group_report_only"),
+        "start_timestamp": float(timestamps[0]),
+        "separation_timestamp": float(timestamps[observed_index]),
+        "elapsed_seconds_from_segment_start": elapsed,
+        "causal_rotation_phase": float(
+            record["frames"]["phase"][observed_index]),
+        "elapsed_segment_fraction_report_only": (
+            0.0 if duration <= 1e-12 else elapsed / duration),
+        "so3_arc_observed_rad": float(
+            record["frames"]["so3_arc"][observed_index]),
+        "so3_arc_fraction_of_final_segment_report_only": (
+            0.0 if final_so3 <= 1e-12
+            else float(record["frames"]["so3_arc"][observed_index]) / final_so3),
+        "dominant_abs_arc_observed_rad": float(
+            record["frames"]["dominant_abs"][observed_index]),
+        "dominant_abs_arc_fraction_of_final_segment_report_only": (
+            0.0 if final_abs <= 1e-12
+            else float(record["frames"]["dominant_abs"][observed_index])
+            / final_abs),
+        "signed_dominant_rotation_observed_rad": float(
+            record["frames"]["signed"][observed_index]),
+        "anchor_translation_error_m": float(
+            anchor["translation_error_norm_m"][grid_index]),
+        "anchor_translation_expert_p95_m": float(
+            anchor_envelope[grid_index]),
+        "local_translation_error_m": float(
+            local["translation_error_norm_m"][grid_index]),
+        "local_translation_expert_p95_m": float(
+            local_envelope[grid_index]),
+        "future_segment_information_used_for_candidate": False,
+        "future_segment_information_used_for_sanity_report_only": True,
+    }
+
+
+def phase_proxy_sanity_record(record, canonical, train_records):
+    output = {"first_translation_separation": {}}
+    for reference in ("local", "anchor"):
+        errors = geometry_errors(
+            record["resampled"], canonical, reference)
+        envelope = _metric_envelopes(
+            train_records, canonical, reference)["translation"]
+        index = first_clear_separation_index(
+            errors["translation_error_norm_m"], envelope,
+            consecutive=SEPARATION_CONSECUTIVE_SAMPLES)
+        output["first_translation_separation"][reference] = (
+            None if index is None else
+            _phase_checkpoint(
+                record, canonical, train_records, PHASE_GRID[index]))
+    output["phase_checkpoints"] = [
+        _phase_checkpoint(record, canonical, train_records, phase)
+        for phase in (0.05, 0.10, 0.25, 0.50)
+    ]
+    return output
+
+
+def phase_proxy_sanity_status(failed_sanity):
+    observations = [
+        row["first_translation_separation"]["anchor"]
+        for row in failed_sanity
+        if row["first_translation_separation"]["anchor"] is not None
+    ]
+    if not observations:
+        return "INCONCLUSIVE"
+    if any(
+            row["causal_rotation_phase"] <= 0.1
+            and (row["elapsed_segment_fraction_report_only"] > 0.5
+                 or row["so3_arc_fraction_of_final_segment_report_only"] > 0.5)
+            for row in observations):
+        return "FAIL"
+    if all(
+            row["elapsed_segment_fraction_report_only"] <= 0.30
+            and row["so3_arc_fraction_of_final_segment_report_only"] <= 0.30
+            for row in observations):
+        return "PASS"
+    return "INCONCLUSIVE"
+
+
 def select_expert_canonical_recoveries(dataset, calibration, negative_reference):
     axis = np.asarray(calibration["cycle_axis"], np.float64)
     rows = []
@@ -318,6 +429,7 @@ def build_rollout_segment_records(poses, times, calibration, negative_reference)
                 qualification_score(segment["event"], calibration)),
             "event": dict(segment["event"]),
             "frames": frames,
+            "_timestamps": times[start:end + 1].copy(),
             "resampled": _resample_frames(frames, PHASE_GRID),
             "endpoint_geometry": segment_geometry(
                 poses[start:end + 1], times[start:end + 1], axis),
@@ -373,7 +485,7 @@ def select_rollout_post_tightening_recoveries(records, times, screw):
 def _serialize_record(record, canonical):
     output = {
         key: value for key, value in record.items()
-        if key not in {"frames", "resampled"}
+        if key not in {"frames", "resampled", "_timestamps"}
     }
     output["phase_samples"] = PHASE_GRID.astype(float).tolist()
     output["local_geometry"] = geometry_errors(
@@ -516,6 +628,39 @@ def main(argv=None):
         rollout_all, rollout_times, screw)
     successful = [row for row in rollout if row["group_report_only"] == "S"]
     failed = [row for row in rollout if row["group_report_only"] == "F"]
+    successful_sanity = [
+        phase_proxy_sanity_record(row, canonical, expert_train)
+        for row in successful]
+    failed_sanity = [
+        phase_proxy_sanity_record(row, canonical, expert_train)
+        for row in failed]
+    phase_proxy_status = phase_proxy_sanity_status(failed_sanity)
+    critical_sanity = next((
+        sanity for row, sanity in zip(failed, failed_sanity)
+        if int(row["segment_index"]) == 4), None)
+    critical_anchor = (
+        None if critical_sanity is None else
+        critical_sanity["first_translation_separation"]["anchor"])
+    critical_segment_4 = (
+        None if critical_anchor is None else {
+            **critical_anchor,
+            "rotation_phase_at_anchor_translation_separation":
+                critical_anchor["causal_rotation_phase"],
+            "elapsed_fraction_at_separation":
+                critical_anchor["elapsed_segment_fraction_report_only"],
+            "so3_arc_fraction_at_separation":
+                critical_anchor[
+                    "so3_arc_fraction_of_final_segment_report_only"],
+            "dominant_abs_arc_fraction_at_separation":
+                critical_anchor[
+                    "dominant_abs_arc_fraction_of_final_segment_report_only"],
+            "elapsed_seconds_at_separation":
+                critical_anchor["elapsed_seconds_from_segment_start"],
+            "anchor_translation_error":
+                critical_anchor["anchor_translation_error_m"],
+            "anchor_translation_p95":
+                critical_anchor["anchor_translation_expert_p95_m"],
+        })
     results = {
         "local": _feasibility(
             expert_train, expert_validation, successful, failed,
@@ -618,6 +763,14 @@ def main(argv=None):
         "R3_C2_FEASIBILITY_GATE": feasibility_gate_status(
             failed, recommendation),
         "candidate_evidence": results,
+        "phase_proxy_sanity": {
+            "future_segment_information_used_for_candidate": False,
+            "future_segment_information_used_for_sanity_report_only": True,
+            "successful": successful_sanity,
+            "failed": failed_sanity,
+            "CRITICAL_FAILED_SEGMENT_4": critical_segment_4,
+        },
+        "R3_C2_PHASE_PROXY_SANITY": phase_proxy_status,
         "NEXT_STATE_RECOMMENDATION": recommendation,
         "TRAIN_R3_C2": "NO",
         "TRAIN_R3_C1": "NO",
@@ -644,6 +797,8 @@ def main(argv=None):
         "selection_error": (
             None if selection_valid else
             "no failed post-tightening recovery samples were selected"),
+        "R3_C2_PHASE_PROXY_SANITY": phase_proxy_status,
+        "CRITICAL_FAILED_SEGMENT_4": critical_segment_4,
         "first_separation_phase": {
             reference: {
                 name: row["failed_first_clear_separation_phase"]
