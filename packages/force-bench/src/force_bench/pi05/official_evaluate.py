@@ -304,7 +304,7 @@ def main(argv=None):
     from .progress_memory import (
         STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
         STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31,
-    STATE_CONTRACT_RECOVERY32,
+    STATE_CONTRACT_RECOVERY32, STATE_CONTRACT_PERSISTENCE32,
     )
 
     parser = argparse.ArgumentParser()
@@ -321,7 +321,7 @@ def main(argv=None):
     parser.add_argument("--state-contract", choices=(
         STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
         STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31,
-        STATE_CONTRACT_RECOVERY32),
+        STATE_CONTRACT_RECOVERY32, STATE_CONTRACT_PERSISTENCE32),
         default=STATE_CONTRACT_LEGACY)
     parser.add_argument("--random-seed", type=int, default=0)
     parser.add_argument("--time-bin-s", type=float, default=10.0)

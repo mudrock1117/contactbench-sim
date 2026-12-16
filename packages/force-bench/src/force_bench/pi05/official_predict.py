@@ -11,7 +11,7 @@ from .inference import load_policy
 from .progress_memory import (
     STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
     STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31,
-    STATE_CONTRACT_RECOVERY32,
+    STATE_CONTRACT_RECOVERY32, STATE_CONTRACT_PERSISTENCE32,
 )
 
 
@@ -29,7 +29,7 @@ def main(argv=None):
     p.add_argument("--state-contract", choices=(
         STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
         STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31,
-        STATE_CONTRACT_RECOVERY32),
+        STATE_CONTRACT_RECOVERY32, STATE_CONTRACT_PERSISTENCE32),
         default=STATE_CONTRACT_LEGACY)
     a = p.parse_args(argv)
     config, policy = load_policy(

@@ -15,7 +15,7 @@ from .inference import _validate_protocol_metadata
 from .progress_memory import (
     STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
     STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31,
-    STATE_CONTRACT_RECOVERY32,
+    STATE_CONTRACT_RECOVERY32, STATE_CONTRACT_PERSISTENCE32,
 )
 
 
@@ -68,7 +68,8 @@ def _training_contract(profile, config):
                 config.policy_metadata[
                     "cycle_minimum_reversal_rotation_rad"],
         })
-    if config.policy_metadata["state_contract"] == STATE_CONTRACT_QUALIFIED31:
+    if config.policy_metadata["state_contract"] in (
+            STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_PERSISTENCE32):
         contract.update({
             "qualified_cycle_memory_version":
                 config.policy_metadata["qualified_cycle_memory_version"],
@@ -77,6 +78,9 @@ def _training_contract(profile, config):
             "qualification_calibration":
                 config.policy_metadata["qualification_calibration"],
         })
+    if config.policy_metadata["state_contract"] == STATE_CONTRACT_PERSISTENCE32:
+        contract["directional_persistence_memory_version"] = (
+            config.policy_metadata["directional_persistence_memory_version"])
     if config.policy_metadata["state_contract"] == STATE_CONTRACT_RECOVERY32:
         contract.update({
             "qualified_cycle_recovery_memory_version":
@@ -228,7 +232,7 @@ def main(argv=None):
     p.add_argument("--state-contract", choices=(
         STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
         STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31,
-        STATE_CONTRACT_RECOVERY32),
+        STATE_CONTRACT_RECOVERY32, STATE_CONTRACT_PERSISTENCE32),
         default=STATE_CONTRACT_LEGACY)
     p.add_argument("--warm-start-model")
     a = p.parse_args(argv)

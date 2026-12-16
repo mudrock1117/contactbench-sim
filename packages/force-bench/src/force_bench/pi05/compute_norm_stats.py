@@ -10,6 +10,7 @@ from .config import (ASSET_ID, ALLEN_KEY_ASSET_ID, ALLEN_KEY_ASSET_ID_12HZ,
                      R3A1_PROGRESS24_ASSET_ID, R3A2_CYCLE30_ASSET_ID,
                      R3A3_QUALIFIED31_ASSET_ID,
                      R3B1_RECOVERY32_ASSET_ID,
+                     R3C1_PERSISTENCE32_ASSET_ID,
                      DEFAULT_DATA, DEFAULT_MODEL_ROOT)
 from .dataset import ContactBenchInputs, ContactBenchPi05Dataset
 from .official import activate_openpi
@@ -17,6 +18,7 @@ from .progress_memory import (
     PROGRESS_MEMORY_VERSION, STATE_CONTRACT_LEGACY,
     STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
     STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32,
+    STATE_CONTRACT_PERSISTENCE32,
     state_dim_for_contract,
 )
 from .cycle_memory import (
@@ -32,6 +34,9 @@ from .qualified_cycle_recovery_memory import (
     QUALIFIED_CYCLE_RECOVERY_MEMORY_VERSION,
     NEGATIVE_RESET_CALIBRATION_VERSION,
     calibrate_negative_reset_memory,
+)
+from .directional_persistence_memory import (
+    DIRECTIONAL_PERSISTENCE_MEMORY_VERSION,
 )
 
 
@@ -89,7 +94,8 @@ def main(argv=None):
     qualified_cycle_calibration = None
     negative_reset_calibration = None
     if a.state_contract in (STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31,
-                             STATE_CONTRACT_RECOVERY32):
+                             STATE_CONTRACT_RECOVERY32,
+                             STATE_CONTRACT_PERSISTENCE32):
         calibration_dataset = ContactBenchPi05Dataset(
             **dataset_kwargs, state_contract=STATE_CONTRACT_PROGRESS24)
         pose_sequences = [np.asarray(
@@ -120,7 +126,9 @@ def main(argv=None):
         stats["state"].update(np.asarray(item["state"], np.float32))
         stats["actions"].update(np.asarray(item["actions"], np.float32))
     result = {key: value.get_statistics() for key, value in stats.items()}
-    asset_id = ((R3B1_RECOVERY32_ASSET_ID
+    asset_id = ((R3C1_PERSISTENCE32_ASSET_ID
+                 if a.state_contract == STATE_CONTRACT_PERSISTENCE32
+                 else R3B1_RECOVERY32_ASSET_ID
                  if a.state_contract == STATE_CONTRACT_RECOVERY32
                  else R3A3_QUALIFIED31_ASSET_ID
                  if a.state_contract == STATE_CONTRACT_QUALIFIED31
@@ -155,19 +163,22 @@ def main(argv=None):
             PROGRESS_MEMORY_VERSION
             if a.state_contract in (
                 STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
-                STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32)
+                STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32,
+                STATE_CONTRACT_PERSISTENCE32)
             else None),
         "progress_memory_hz": (
             60 if a.state_contract in (
                 STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
-                STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32)
+                STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32,
+                STATE_CONTRACT_PERSISTENCE32)
             else None),
         "cycle_memory_version": (
             CYCLE_MEMORY_VERSION
             if a.state_contract == STATE_CONTRACT_CYCLE30 else None),
         "cycle_axis": (
             qualified_cycle_calibration["cycle_axis"]
-            if a.state_contract == STATE_CONTRACT_RECOVERY32
+            if a.state_contract in (
+                STATE_CONTRACT_RECOVERY32, STATE_CONTRACT_PERSISTENCE32)
             else None if cycle_axis is None
             else cycle_axis.astype(float).tolist()),
         "cycle_axis_calibration": (
@@ -190,21 +201,28 @@ def main(argv=None):
         "qualified_cycle_memory_version": (
             QUALIFIED_CYCLE_MEMORY_VERSION
             if a.state_contract in (
-                STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32)
+                STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32,
+                STATE_CONTRACT_PERSISTENCE32)
             else None),
         "qualification_calibration_version": (
             QUALIFICATION_CALIBRATION_VERSION
             if a.state_contract in (
-                STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32)
+                STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32,
+                STATE_CONTRACT_PERSISTENCE32)
             else None),
         "qualification_calibration": qualified_cycle_calibration,
+        "directional_persistence_memory_version": (
+            DIRECTIONAL_PERSISTENCE_MEMORY_VERSION
+            if a.state_contract == STATE_CONTRACT_PERSISTENCE32 else None),
         "privileged_labels_used": (
             False if a.state_contract in (
-                STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32)
+                STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32,
+                STATE_CONTRACT_PERSISTENCE32)
             else None),
         "validation_refit": (
             False if a.state_contract in (
-                STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32)
+                STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32,
+                STATE_CONTRACT_PERSISTENCE32)
             else None),
         "qualified_cycle_recovery_memory_version": (
             QUALIFIED_CYCLE_RECOVERY_MEMORY_VERSION

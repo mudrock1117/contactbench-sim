@@ -16,7 +16,7 @@ from .action_protocol import sample_action_window
 from .progress_memory import (
     STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
     STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31,
-    STATE_CONTRACT_RECOVERY32,
+    STATE_CONTRACT_RECOVERY32, STATE_CONTRACT_PERSISTENCE32,
     build_measured_path_memory,
     causal_memory_at, state_dim_for_contract,
 )
@@ -28,6 +28,9 @@ from .qualified_cycle_memory import (
 )
 from .qualified_cycle_recovery_memory import (
     build_qualified_cycle_recovery_memory, causal_recovery_memory_at,
+)
+from .directional_persistence_memory import (
+    build_directional_persistence_memory, causal_directional_persistence_at,
 )
 
 CARD_PROMPT = "pick up the thin object on the table"
@@ -53,7 +56,8 @@ class ContactBenchPi05Dataset:
         state_dim_for_contract(state_contract)
         memory_contract = state_contract in (
             STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
-            STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32)
+            STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32,
+            STATE_CONTRACT_PERSISTENCE32)
         if memory_contract and split == "test":
             raise ValueError("Seed35/test split is sealed for R3-A1")
         if memory_contract and task != "tighten_screw_with_allen_key_from_table":
@@ -64,7 +68,8 @@ class ContactBenchPi05Dataset:
             cycle_axis = np.asarray(cycle_axis, dtype=np.float64)
             if cycle_axis.shape != (3,) or not np.isfinite(cycle_axis).all():
                 raise ValueError("cycle_axis must be finite shape [3]")
-        if state_contract in (STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32) and qualified_cycle_calibration is None:
+        if state_contract in (STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32,
+            STATE_CONTRACT_PERSISTENCE32) and qualified_cycle_calibration is None:
             raise ValueError("R3-A3 state contract requires train-fitted qualification calibration")
         if state_contract == STATE_CONTRACT_RECOVERY32 and negative_reset_calibration is None:
             raise ValueError("R3-B1 state contract requires train-fitted negative reset calibration")
@@ -110,6 +115,7 @@ class ContactBenchPi05Dataset:
         self._cycle_memory = {}
         self._qualified_cycle_memory = {}
         self._recovery_memory = {}
+        self._directional_persistence_memory = {}
         self.cycle_axis = None if cycle_axis is None else cycle_axis.copy()
         self.qualified_cycle_calibration = qualified_cycle_calibration
         self.negative_reset_calibration = negative_reset_calibration
@@ -147,6 +153,12 @@ class ContactBenchPi05Dataset:
                         self.negative_reset_calibration)
                     self._recovery_memory[episode_id] = (
                         recovery_times, recovery_values)
+                elif self.state_contract == STATE_CONTRACT_PERSISTENCE32:
+                    persistence_times, persistence_values, _ = build_directional_persistence_memory(
+                        ep["action_anchor_tcp_pose_world_xyzw"][:count],
+                        ep["timestamps"][:count], self.qualified_cycle_calibration)
+                    self._directional_persistence_memory[episode_id] = (
+                        persistence_times, persistence_values)
 
     def __len__(self):
         return len(self.base)
@@ -180,7 +192,8 @@ class ContactBenchPi05Dataset:
             anchor[None], np.asarray([anchor_width]), anchor)[0].astype(np.float32)
         if self.state_contract in (
                 STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
-                STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32):
+                STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32,
+            STATE_CONTRACT_PERSISTENCE32):
             memory, memory_index = causal_memory_at(
                 *self._progress_memory[str(sample["episode_id"])], anchor_s)
             parts = [state10, memory]
@@ -196,6 +209,11 @@ class ContactBenchPi05Dataset:
                 recovery, cycle_index = causal_recovery_memory_at(
                     *self._recovery_memory[str(sample["episode_id"])], anchor_s)
                 parts.append(recovery)
+            elif self.state_contract == STATE_CONTRACT_PERSISTENCE32:
+                persistence, cycle_index = causal_directional_persistence_at(
+                    *self._directional_persistence_memory[str(sample["episode_id"])],
+                    anchor_s)
+                parts.append(persistence)
             else:
                 cycle_index = None
             state = np.concatenate(parts).astype(np.float32)

@@ -13,7 +13,7 @@ from .progress_memory import (
     PROGRESS_MEMORY_VERSION, STATE_CONTRACT_LEGACY,
     STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
     STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32,
-    state_dim_for_contract,
+    STATE_CONTRACT_PERSISTENCE32, state_dim_for_contract,
 )
 from .cycle_memory import (
     CYCLE_MEMORY_VERSION, CYCLE_AXIS_CALIBRATION,
@@ -29,6 +29,9 @@ from .qualified_cycle_recovery_memory import (
     NEGATIVE_RESET_CALIBRATION_VERSION,
     validate_negative_reset_calibration,
 )
+from .directional_persistence_memory import (
+    DIRECTIONAL_PERSISTENCE_MEMORY_VERSION,
+)
 from .official import activate_openpi
 
 DEFAULT_MODEL_ROOT = Path("/home/zdh/contactbench_models/pi05")
@@ -40,6 +43,7 @@ R3A1_PROGRESS24_ASSET_ID = "contactbench_allen_key_r3a1_progress24_24hz"
 R3A2_CYCLE30_ASSET_ID = "contactbench_allen_key_r3a2_cycle30_24hz"
 R3A3_QUALIFIED31_ASSET_ID = "contactbench_allen_key_r3a3_qualified_cycle31_24hz"
 R3B1_RECOVERY32_ASSET_ID = "contactbench_allen_key_r3b1_qualified_cycle_recovery32_24hz"
+R3C1_PERSISTENCE32_ASSET_ID = "contactbench_allen_key_r3c1_qualified_cycle_persistence32_24hz"
 PROFILE_CHOICES = ("smoke", "smoke_no_ema", "smoke_lora", "paper", "paper_lora")
 SMOKE_PROFILES = frozenset(("smoke", "smoke_no_ema", "smoke_lora"))
 LORA_PROFILES = frozenset(("smoke_lora", "paper_lora"))
@@ -102,6 +106,10 @@ def _strict_model_transforms(model_config, prompt):
 def _asset_id(task, policy_hz, state_contract):
     if not task.startswith("tighten_screw"):
         return ASSET_ID
+    if state_contract == STATE_CONTRACT_PERSISTENCE32:
+        if policy_hz != 24:
+            raise ValueError("R3-C1 persistence state contract requires 24 Hz")
+        return R3C1_PERSISTENCE32_ASSET_ID
     if state_contract == STATE_CONTRACT_RECOVERY32:
         if policy_hz != 24:
             raise ValueError("R3-B1 recovery state contract requires 24 Hz")
@@ -153,7 +161,8 @@ def _load_cycle_axis(assets_dir, asset_id, state_contract):
 
 
 def _load_qualified_calibration(assets_dir, asset_id, state_contract):
-    if state_contract not in (STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32):
+    if state_contract not in (STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32,
+                              STATE_CONTRACT_PERSISTENCE32):
         return None
     path = Path(assets_dir) / asset_id / "contactbench_protocol.json"
     if not path.is_file():
@@ -171,6 +180,9 @@ def _load_qualified_calibration(assets_dir, asset_id, state_contract):
         "validation_refit": False,
         "seed35_read": False,
     }
+    if state_contract == STATE_CONTRACT_PERSISTENCE32:
+        expected["directional_persistence_memory_version"] = (
+            DIRECTIONAL_PERSISTENCE_MEMORY_VERSION)
     mismatched = {key: {"expected": value, "actual": protocol.get(key)}
                   for key, value in expected.items()
                   if protocol.get(key) != value}
@@ -247,7 +259,8 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
     state_dim = state_dim_for_contract(state_contract)
     if state_contract in (STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
                           STATE_CONTRACT_QUALIFIED31,
-                          STATE_CONTRACT_RECOVERY32) and task != "tighten_screw_with_allen_key_from_table":
+                          STATE_CONTRACT_RECOVERY32,
+                          STATE_CONTRACT_PERSISTENCE32) and task != "tighten_screw_with_allen_key_from_table":
         raise ValueError("R3-A1 progress state contract is Allen Key only")
     if warm_start_checkpoint is not None and resume:
         raise ValueError("warm start is a new experiment and cannot use --resume")
@@ -374,19 +387,22 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
                 PROGRESS_MEMORY_VERSION
                 if state_contract in (
                     STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
-                    STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32)
+                    STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32,
+                              STATE_CONTRACT_PERSISTENCE32)
                 else None),
             "progress_memory_hz": (
                 60 if state_contract in (
                     STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
-                    STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32)
+                    STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32,
+                              STATE_CONTRACT_PERSISTENCE32)
                 else None),
             "cycle_memory_version": (
                 CYCLE_MEMORY_VERSION
                 if state_contract == STATE_CONTRACT_CYCLE30 else None),
             "cycle_axis": (
                 qualified_cycle_calibration["cycle_axis"]
-                if state_contract == STATE_CONTRACT_RECOVERY32
+                if state_contract in (
+                    STATE_CONTRACT_RECOVERY32, STATE_CONTRACT_PERSISTENCE32)
                 else None if cycle_axis is None else list(cycle_axis)),
             "cycle_axis_calibration": (
                 CYCLE_AXIS_CALIBRATION
@@ -407,14 +423,19 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
             "qualified_cycle_memory_version": (
                 QUALIFIED_CYCLE_MEMORY_VERSION
                 if state_contract in (
-                    STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32)
+                    STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32,
+                              STATE_CONTRACT_PERSISTENCE32)
                 else None),
             "qualification_calibration_version": (
                 QUALIFICATION_CALIBRATION_VERSION
                 if state_contract in (
-                    STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32)
+                    STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32,
+                              STATE_CONTRACT_PERSISTENCE32)
                 else None),
             "qualification_calibration": qualified_cycle_calibration,
+            "directional_persistence_memory_version": (
+                DIRECTIONAL_PERSISTENCE_MEMORY_VERSION
+                if state_contract == STATE_CONTRACT_PERSISTENCE32 else None),
             "qualified_cycle_recovery_memory_version": (
                 QUALIFIED_CYCLE_RECOVERY_MEMORY_VERSION
                 if state_contract == STATE_CONTRACT_RECOVERY32 else None),
