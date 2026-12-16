@@ -16,6 +16,7 @@ from .action_protocol import sample_action_window
 from .progress_memory import (
     STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
     STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31,
+    STATE_CONTRACT_RECOVERY32,
     build_measured_path_memory,
     causal_memory_at, state_dim_for_contract,
 )

@@ -1,4 +1,6 @@
+import ast
 import copy
+from pathlib import Path
 import numpy as np
 import pytest
 
@@ -112,3 +114,64 @@ def test_wrong_recovery_version_fails_fast():
     negative["memory_version"] = "wrong"
     with pytest.raises(ValueError, match="calibration mismatch"):
         validate_negative_reset_calibration(negative)
+
+
+def test_dataset_recovery_contract_dispatch_reaches_b1_guard(tmp_path):
+    from force_bench.pi05.dataset import ContactBenchPi05Dataset
+    from force_bench.pi05.progress_memory import STATE_CONTRACT_RECOVERY32
+
+    with pytest.raises(
+            ValueError,
+            match="R3-B1 state contract requires train-fitted negative reset calibration"):
+        ContactBenchPi05Dataset(
+            tmp_path,
+            task="tighten_screw_with_allen_key_from_table",
+            split="train",
+            state_contract=STATE_CONTRACT_RECOVERY32,
+            qualified_cycle_calibration={},
+            negative_reset_calibration=None,
+        )
+
+
+def test_b1_module_wiring_declares_every_referenced_b1_symbol():
+    root = Path(__file__).parents[1] / "src" / "force_bench" / "pi05"
+    requirements = {
+        "dataset.py": {
+            "STATE_CONTRACT_RECOVERY32",
+            "build_qualified_cycle_recovery_memory",
+            "causal_recovery_memory_at",
+        },
+        "compute_norm_stats.py": {
+            "STATE_CONTRACT_RECOVERY32", "R3B1_RECOVERY32_ASSET_ID",
+            "calibrate_negative_reset_memory",
+        },
+        "inference.py": {
+            "STATE_CONTRACT_RECOVERY32", "R3B1_RECOVERY32_ASSET_ID",
+            "validate_negative_reset_calibration",
+        },
+        "official_train.py": {"STATE_CONTRACT_RECOVERY32"},
+        "official_evaluate.py": {"STATE_CONTRACT_RECOVERY32"},
+        "official_predict.py": {"STATE_CONTRACT_RECOVERY32"},
+        "official_server.py": {"STATE_CONTRACT_RECOVERY32"},
+        "run_closed_loop.py": {
+            "STATE_CONTRACT_RECOVERY32", "QualifiedCycleRecoveryMemory",
+            "validate_negative_reset_calibration",
+        },
+    }
+    for filename, required in requirements.items():
+        source = (root / filename).read_text(encoding="utf-8")
+        tree = ast.parse(source, filename=filename)
+        declared = set()
+        referenced = set()
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+                declared.add(node.name)
+            elif isinstance(node, ast.ImportFrom):
+                declared.update(alias.asname or alias.name for alias in node.names)
+            elif isinstance(node, ast.Import):
+                declared.update(alias.asname or alias.name.split(".")[0]
+                                for alias in node.names)
+            elif isinstance(node, ast.Name):
+                referenced.add(node.id)
+        assert required <= referenced, (filename, required - referenced)
+        assert required <= declared, (filename, required - declared)
