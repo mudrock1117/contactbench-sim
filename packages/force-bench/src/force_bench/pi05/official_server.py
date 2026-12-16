@@ -13,6 +13,7 @@ from .inference import load_policy
 from .progress_memory import (
     STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
     STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31,
+    STATE_CONTRACT_RECOVERY32,
     state_dim_for_contract,
 )
 
@@ -31,7 +32,8 @@ def main(argv=None):
     p.add_argument("--policy-hz", type=int, choices=(12,24))
     p.add_argument("--state-contract", choices=(
         STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
-        STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31),
+        STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31,
+        STATE_CONTRACT_RECOVERY32),
         default=STATE_CONTRACT_LEGACY)
     a = p.parse_args(argv)
     configured_hz = int(TASK_SPECS[a.task]["policy_hz"] if a.policy_hz is None else a.policy_hz)

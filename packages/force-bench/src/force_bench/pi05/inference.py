@@ -8,11 +8,12 @@ import numpy as np
 from .config import (ASSET_ID, ALLEN_KEY_ASSET_ID, ALLEN_KEY_ASSET_ID_12HZ,
                      R3A1_PROGRESS24_ASSET_ID, R3A2_CYCLE30_ASSET_ID,
                      R3A3_QUALIFIED31_ASSET_ID,
+                     R3B1_RECOVERY32_ASSET_ID,
                      DEFAULT_DATA, DEFAULT_MODEL_ROOT, make_config)
 from .progress_memory import (
     PROGRESS_MEMORY_VERSION, STATE_CONTRACT_LEGACY,
     STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
-    STATE_CONTRACT_QUALIFIED31,
+    STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32,
     state_dim_for_contract,
 )
 from .cycle_memory import (
@@ -23,6 +24,11 @@ from .cycle_memory import (
 from .qualified_cycle_memory import (
     QUALIFIED_CYCLE_MEMORY_VERSION, QUALIFICATION_CALIBRATION_VERSION,
     _validate_calibration,
+)
+from .qualified_cycle_recovery_memory import (
+    QUALIFIED_CYCLE_RECOVERY_MEMORY_VERSION,
+    NEGATIVE_RESET_CALIBRATION_VERSION,
+    validate_negative_reset_calibration,
 )
 from .official import activate_openpi
 
@@ -56,7 +62,7 @@ def _validate_protocol_metadata(
         expected["state_contract"] = expected_state_contract
     if expected_state_contract in (
             STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
-            STATE_CONTRACT_QUALIFIED31):
+            STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32):
         expected["progress_memory_version"] = PROGRESS_MEMORY_VERSION
         expected["progress_memory_hz"] = 60
     if expected_state_contract == STATE_CONTRACT_CYCLE30:
@@ -70,7 +76,7 @@ def _validate_protocol_metadata(
             "cycle_minimum_reversal_rotation_rad":
                 DEFAULT_MIN_REVERSAL_ROTATION_RAD,
         })
-    if expected_state_contract == STATE_CONTRACT_QUALIFIED31:
+    if expected_state_contract in (STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32):
         expected.update({
             "qualified_cycle_memory_version": QUALIFIED_CYCLE_MEMORY_VERSION,
             "qualification_calibration_version": QUALIFICATION_CALIBRATION_VERSION,
@@ -78,6 +84,15 @@ def _validate_protocol_metadata(
             "validation_refit": False,
         })
         _validate_calibration(protocol.get("qualification_calibration"))
+    if expected_state_contract == STATE_CONTRACT_RECOVERY32:
+        expected.update({
+            "qualified_cycle_recovery_memory_version":
+                QUALIFIED_CYCLE_RECOVERY_MEMORY_VERSION,
+            "negative_reset_calibration_version":
+                NEGATIVE_RESET_CALIBRATION_VERSION,
+        })
+        validate_negative_reset_calibration(
+            protocol.get("negative_reset_calibration"))
     if expected_task is not None:
         expected["task"] = str(expected_task)
     missing = sorted(set(expected) - set(protocol))
@@ -184,7 +199,9 @@ def load_policy(config_profile, checkpoint, *, device=None,
         model_root=model_root, task=task, split_manifest=split_manifest,
         policy_hz=policy_hz, state_contract=state_contract)
     resolved_hz = int(config.policy_metadata["policy_hz"])
-    asset_id = ((R3A3_QUALIFIED31_ASSET_ID
+    asset_id = ((R3B1_RECOVERY32_ASSET_ID
+                 if state_contract == STATE_CONTRACT_RECOVERY32
+                 else R3A3_QUALIFIED31_ASSET_ID
                  if state_contract == STATE_CONTRACT_QUALIFIED31
                  else R3A2_CYCLE30_ASSET_ID
                  if state_contract == STATE_CONTRACT_CYCLE30

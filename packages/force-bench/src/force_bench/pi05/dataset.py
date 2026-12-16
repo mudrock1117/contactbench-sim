@@ -25,6 +25,9 @@ from .cycle_memory import (
 from .qualified_cycle_memory import (
     build_qualified_cycle_memory, causal_qualified_cycle_memory_at,
 )
+from .qualified_cycle_recovery_memory import (
+    build_qualified_cycle_recovery_memory, causal_recovery_memory_at,
+)
 
 CARD_PROMPT = "pick up the thin object on the table"
 ALLEN_KEY_PROMPT = "tighten the screw with the Allen key."
@@ -44,12 +47,12 @@ PHYSICS_HZ = 60
 class ContactBenchPi05Dataset:
     """One causal wrist observation and 32 fixed-anchor 10D EEF targets."""
 
-    def __init__(self, data_path, *, success_only=True, prompt=None, task="retrieve_card_from_deck", policy_hz=None, split_manifest=None, split="train", state_contract=STATE_CONTRACT_LEGACY, cycle_axis=None, qualified_cycle_calibration=None):
+    def __init__(self, data_path, *, success_only=True, prompt=None, task="retrieve_card_from_deck", policy_hz=None, split_manifest=None, split="train", state_contract=STATE_CONTRACT_LEGACY, cycle_axis=None, qualified_cycle_calibration=None, negative_reset_calibration=None):
         state_contract = str(state_contract)
         state_dim_for_contract(state_contract)
         memory_contract = state_contract in (
             STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
-            STATE_CONTRACT_QUALIFIED31)
+            STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32)
         if memory_contract and split == "test":
             raise ValueError("Seed35/test split is sealed for R3-A1")
         if memory_contract and task != "tighten_screw_with_allen_key_from_table":
@@ -60,8 +63,10 @@ class ContactBenchPi05Dataset:
             cycle_axis = np.asarray(cycle_axis, dtype=np.float64)
             if cycle_axis.shape != (3,) or not np.isfinite(cycle_axis).all():
                 raise ValueError("cycle_axis must be finite shape [3]")
-        if state_contract == STATE_CONTRACT_QUALIFIED31 and qualified_cycle_calibration is None:
+        if state_contract in (STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32) and qualified_cycle_calibration is None:
             raise ValueError("R3-A3 state contract requires train-fitted qualification calibration")
+        if state_contract == STATE_CONTRACT_RECOVERY32 and negative_reset_calibration is None:
+            raise ValueError("R3-B1 state contract requires train-fitted negative reset calibration")
         if task not in TASK_SPECS:
             raise ValueError(f"unsupported pi0.5 task {task!r}")
         spec = TASK_SPECS[task]
@@ -103,8 +108,10 @@ class ContactBenchPi05Dataset:
         self._progress_memory = {}
         self._cycle_memory = {}
         self._qualified_cycle_memory = {}
+        self._recovery_memory = {}
         self.cycle_axis = None if cycle_axis is None else cycle_axis.copy()
         self.qualified_cycle_calibration = qualified_cycle_calibration
+        self.negative_reset_calibration = negative_reset_calibration
         for item in self.base.episodes:
             ep = item["episode"]
             if (memory_contract
@@ -132,6 +139,13 @@ class ContactBenchPi05Dataset:
                         ep["timestamps"][:count], self.qualified_cycle_calibration)
                     self._qualified_cycle_memory[episode_id] = (
                         qualified_times, qualified_values)
+                elif self.state_contract == STATE_CONTRACT_RECOVERY32:
+                    recovery_times, recovery_values, _ = build_qualified_cycle_recovery_memory(
+                        ep["action_anchor_tcp_pose_world_xyzw"][:count],
+                        ep["timestamps"][:count], self.qualified_cycle_calibration,
+                        self.negative_reset_calibration)
+                    self._recovery_memory[episode_id] = (
+                        recovery_times, recovery_values)
 
     def __len__(self):
         return len(self.base)
@@ -165,7 +179,7 @@ class ContactBenchPi05Dataset:
             anchor[None], np.asarray([anchor_width]), anchor)[0].astype(np.float32)
         if self.state_contract in (
                 STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
-                STATE_CONTRACT_QUALIFIED31):
+                STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32):
             memory, memory_index = causal_memory_at(
                 *self._progress_memory[str(sample["episode_id"])], anchor_s)
             parts = [state10, memory]
@@ -177,6 +191,10 @@ class ContactBenchPi05Dataset:
                 cycle, cycle_index = causal_qualified_cycle_memory_at(
                     *self._qualified_cycle_memory[str(sample["episode_id"])], anchor_s)
                 parts.append(cycle)
+            elif self.state_contract == STATE_CONTRACT_RECOVERY32:
+                recovery, cycle_index = causal_recovery_memory_at(
+                    *self._recovery_memory[str(sample["episode_id"])], anchor_s)
+                parts.append(recovery)
             else:
                 cycle_index = None
             state = np.concatenate(parts).astype(np.float32)
@@ -231,10 +249,10 @@ class ContactBenchInputs(transforms.DataTransformFn):
             raise ValueError(f"wrist_rgb must be HWC uint8 [240,320,3], got {image.shape}")
         blank = np.zeros_like(image)
         state = np.asarray(data["state"], dtype=np.float32)
-        if (state.ndim != 1 or state.shape[0] not in (10, 24, 30, 31)
+        if (state.ndim != 1 or state.shape[0] not in (10, 24, 30, 31, 32)
                 or not np.isfinite(state).all()):
             raise ValueError(
-                f"state must be finite shape [10], [24], [30], or [31], got {state.shape}")
+                f"state must be finite shape [10], [24], [30], [31], or [32], got {state.shape}")
         result = {
             "state": state,
             "image": {

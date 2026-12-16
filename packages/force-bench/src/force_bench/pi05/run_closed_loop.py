@@ -19,11 +19,16 @@ from .closed_loop_diagnostics import (
 from .progress_memory import (
     MeasuredPathMemory, STATE_CONTRACT_LEGACY,
     STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
-    STATE_CONTRACT_QUALIFIED31,
+    STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32,
     state_dim_for_contract,
 )
 from .cycle_memory import (
     CYCLE_MEMORY_VERSION, CYCLE_AXIS_CALIBRATION, CycleMemory,
+)
+from .qualified_cycle_recovery_memory import (
+    QUALIFIED_CYCLE_RECOVERY_MEMORY_VERSION,
+    NEGATIVE_RESET_CALIBRATION_VERSION,
+    QualifiedCycleRecoveryMemory, validate_negative_reset_calibration,
 )
 from .qualified_cycle_memory import (
     QUALIFIED_CYCLE_MEMORY_VERSION, QUALIFICATION_CALIBRATION_VERSION,
@@ -40,7 +45,7 @@ def _policy_stream(observation):
     return observation
 
 
-def _model_input(observation, *, state_contract=STATE_CONTRACT_LEGACY, memory=None, cycle_memory=None, qualified_cycle_memory=None):
+def _model_input(observation, *, state_contract=STATE_CONTRACT_LEGACY, memory=None, cycle_memory=None, qualified_cycle_memory=None, recovery_memory=None):
     stream = _policy_stream(observation)
     rgb = np.asarray(stream["rgb"], np.uint8)
     if rgb.shape != (3, 240, 320) or not bool(stream["rgb_valid"]):
@@ -52,7 +57,7 @@ def _model_input(observation, *, state_contract=STATE_CONTRACT_LEGACY, memory=No
     state10 = relative_eef_history(
         pose[None], np.asarray([width]), pose)[0].astype(np.float32)
     if state_contract in (STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
-                           STATE_CONTRACT_QUALIFIED31):
+                           STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32):
         if memory is None:
             raise RuntimeError("measured path state contract requires path memory")
         parts = [state10, memory.snapshot()]
@@ -64,6 +69,10 @@ def _model_input(observation, *, state_contract=STATE_CONTRACT_LEGACY, memory=No
             if qualified_cycle_memory is None:
                 raise RuntimeError("R3-A3 state contract requires qualified cycle memory")
             parts.append(qualified_cycle_memory.snapshot())
+        elif state_contract == STATE_CONTRACT_RECOVERY32:
+            if recovery_memory is None:
+                raise RuntimeError("R3-B1 state contract requires recovery memory")
+            parts.append(recovery_memory.snapshot())
         state = np.concatenate(parts).astype(np.float32)
     else:
         state = state10
@@ -75,11 +84,12 @@ def _model_input(observation, *, state_contract=STATE_CONTRACT_LEGACY, memory=No
     return rgb, state, stream
 
 
-def _request(conn, observation, policy_hz, *, state_contract=STATE_CONTRACT_LEGACY, memory=None, cycle_memory=None, qualified_cycle_memory=None, cycle_axis=None):
+def _request(conn, observation, policy_hz, *, state_contract=STATE_CONTRACT_LEGACY, memory=None, cycle_memory=None, qualified_cycle_memory=None, recovery_memory=None, cycle_axis=None):
     rgb, state, stream = _model_input(
         observation, state_contract=state_contract, memory=memory,
         cycle_memory=cycle_memory,
-        qualified_cycle_memory=qualified_cycle_memory)
+        qualified_cycle_memory=qualified_cycle_memory,
+        recovery_memory=recovery_memory)
     started = time.perf_counter()
     send_arrays(conn, {
         "rgb_wrist": rgb, "state": state,
@@ -103,7 +113,7 @@ def _request(conn, observation, policy_hz, *, state_contract=STATE_CONTRACT_LEGA
 
 def _load_runtime_cycle_axis(path, state_contract):
     if state_contract != STATE_CONTRACT_CYCLE30:
-        if path is not None and state_contract != STATE_CONTRACT_QUALIFIED31:
+        if path is not None and state_contract not in (STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32):
             raise ValueError("--cycle-protocol is only valid for cycle-memory contracts")
         return None
     if path is None:
@@ -132,14 +142,14 @@ def _load_runtime_cycle_axis(path, state_contract):
 
 
 def _load_runtime_qualified_calibration(path, state_contract):
-    if state_contract != STATE_CONTRACT_QUALIFIED31:
+    if state_contract not in (STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32):
         return None
     if path is None:
         raise ValueError("R3-A3 closed loop requires --cycle-protocol")
     protocol = json.loads(Path(path).read_text(encoding="utf-8"))
     expected = {
-        "state_contract": STATE_CONTRACT_QUALIFIED31,
-        "state_dim": 31,
+        "state_contract": state_contract,
+        "state_dim": state_dim_for_contract(state_contract),
         "qualified_cycle_memory_version": QUALIFIED_CYCLE_MEMORY_VERSION,
         "qualification_calibration_version": QUALIFICATION_CALIBRATION_VERSION,
         "fit_split": "train",
@@ -154,6 +164,25 @@ def _load_runtime_qualified_calibration(path, state_contract):
         raise ValueError(f"R3-A3 runtime protocol mismatch: {mismatched}")
     calibration = protocol.get("qualification_calibration")
     _validate_calibration(calibration)
+    if state_contract == STATE_CONTRACT_RECOVERY32:
+        expected_recovery = {
+            "qualified_cycle_recovery_memory_version":
+                QUALIFIED_CYCLE_RECOVERY_MEMORY_VERSION,
+            "negative_reset_calibration_version":
+                NEGATIVE_RESET_CALIBRATION_VERSION,
+        }
+        recovery_mismatch = {
+            key: {"expected": value, "actual": protocol.get(key)}
+            for key, value in expected_recovery.items()
+            if protocol.get(key) != value}
+        if recovery_mismatch:
+            raise ValueError(f"R3-B1 runtime protocol mismatch: {recovery_mismatch}")
+        validate_negative_reset_calibration(
+            protocol.get("negative_reset_calibration"))
+        return {
+            "positive": calibration,
+            "negative": protocol["negative_reset_calibration"],
+        }
     return calibration
 
 def _diagnostic_writer(args, policy_hz):
@@ -193,7 +222,8 @@ def main(argv=None):
     p.add_argument("--policy-hz", type=int, choices=(12,24))
     p.add_argument("--state-contract", choices=(
         STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
-        STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31),
+        STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31,
+        STATE_CONTRACT_RECOVERY32),
         default=STATE_CONTRACT_LEGACY)
     p.add_argument("--cycle-protocol")
     p.add_argument("--max-fast-steps", type=int)
@@ -225,7 +255,12 @@ def main(argv=None):
     qualified_calibration = _load_runtime_qualified_calibration(
         a.cycle_protocol, a.state_contract)
     if qualified_calibration is not None:
-        cycle_axis = np.asarray(qualified_calibration["cycle_axis"], np.float64)
+        positive_calibration = (qualified_calibration["positive"]
+                                if a.state_contract == STATE_CONTRACT_RECOVERY32
+                                else qualified_calibration)
+        cycle_axis = np.asarray(positive_calibration["cycle_axis"], np.float64)
+    else:
+        positive_calibration = None
     if a.scene == "retrieve_card_from_deck" and policy_hz != 24:
         raise ValueError("Card pi0.5 remains fixed at 24 Hz")
     max_steps = a.max_fast_steps if a.max_fast_steps is not None else int(round(a.time_limit_s * policy_hz))
@@ -260,6 +295,7 @@ def main(argv=None):
     path_memory = None
     cycle_memory = None
     qualified_cycle_memory = None
+    recovery_memory = None
     full_state_path = (
         Path(a.output) / "rollout_states.npz"
         if a.record_full_state else None)
@@ -270,7 +306,7 @@ def main(argv=None):
     try:
         observation = env.reset()
         if a.state_contract in (STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
-                                 STATE_CONTRACT_QUALIFIED31):
+                                 STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32):
             path_memory = MeasuredPathMemory()
             path_memory.reset(
                 observation["tcp_pose_world_xyzw"],
@@ -307,6 +343,18 @@ def main(argv=None):
                         env.tcp_adapter.actual_tcp_pose(), timestamp)
 
                 env.add_physics_frame_observer(update_qualified_cycle_memory)
+            elif a.state_contract == STATE_CONTRACT_RECOVERY32:
+                recovery_memory = QualifiedCycleRecoveryMemory(
+                    qualified_calibration["positive"],
+                    qualified_calibration["negative"])
+                recovery_memory.reset(
+                    observation["tcp_pose_world_xyzw"], observation["timestamp"])
+
+                def update_recovery_memory(_state, timestamp):
+                    recovery_memory.update(
+                        env.tcp_adapter.actual_tcp_pose(), timestamp)
+
+                env.add_physics_frame_observer(update_recovery_memory)
         if full_state_path is not None:
             full_state_recorder = FullStateRecorder(
                 env.rig.model, full_state_path)
@@ -322,6 +370,7 @@ def main(argv=None):
                 state_contract=a.state_contract, memory=path_memory,
                 cycle_memory=cycle_memory,
                 qualified_cycle_memory=qualified_cycle_memory,
+                recovery_memory=recovery_memory,
                 cycle_axis=cycle_axis)
             targets = target_widths = None
             if writer is not None:

@@ -304,6 +304,7 @@ def main(argv=None):
     from .progress_memory import (
         STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
         STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31,
+    STATE_CONTRACT_RECOVERY32,
     )
 
     parser = argparse.ArgumentParser()
@@ -319,7 +320,8 @@ def main(argv=None):
     parser.add_argument("--execution-horizon", type=int, default=8)
     parser.add_argument("--state-contract", choices=(
         STATE_CONTRACT_LEGACY, STATE_CONTRACT_PROGRESS24,
-        STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31),
+        STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31,
+        STATE_CONTRACT_RECOVERY32),
         default=STATE_CONTRACT_LEGACY)
     parser.add_argument("--random-seed", type=int, default=0)
     parser.add_argument("--time-bin-s", type=float, default=10.0)
@@ -354,7 +356,8 @@ def main(argv=None):
         split_manifest=args.split_manifest, split=split,
         state_contract=args.state_contract,
         cycle_axis=config.data.cycle_axis,
-        qualified_cycle_calibration=config.data.qualified_cycle_calibration)
+        qualified_cycle_calibration=config.data.qualified_cycle_calibration,
+        negative_reset_calibration=config.data.negative_reset_calibration)
     if not args.phase_evaluation and len(dataset) != args.expected_windows:
         raise ValueError(
             f"validation window count mismatch: expected "
