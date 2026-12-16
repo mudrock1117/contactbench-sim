@@ -8,7 +8,8 @@ from force_bench.pi05.audit_qualified_cycle_memory import (
 )
 
 from force_bench.pi05.progress_memory import (
-    STATE_CONTRACT_QUALIFIED31, state_dim_for_contract,
+    STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_PERSISTENCE32,
+    state_dim_for_contract,
 )
 from force_bench.pi05.qualified_cycle_memory import (
     QualifiedCycleMemory,
@@ -110,12 +111,24 @@ def test_missing_or_privileged_calibration_fails_fast():
         QualifiedCycleMemory(calibration)
 
 
-def test_r3a3_state_contract_is_exactly_31_and_openpi_padding_stays_32():
+def test_registered_state_contracts_and_openpi_dimension_are_exact():
+    from force_bench.pi05.dataset import ContactBenchInputs, MODEL_ACTION_DIM
+
     assert state_dim_for_contract(STATE_CONTRACT_QUALIFIED31) == 31
-    from pathlib import Path
-    source = (Path(__file__).parents[1] / "src" / "force_bench" / "pi05" / "dataset.py").read_text(encoding="utf-8")
-    assert "MODEL_ACTION_DIM = 32" in source
-    assert "state.shape[0] not in (10, 24, 30, 31)" in source
+    assert state_dim_for_contract(STATE_CONTRACT_PERSISTENCE32) == 32
+    assert MODEL_ACTION_DIM == 32
+
+    transform = ContactBenchInputs(model_type=None)
+    base = {
+        "wrist_rgb": np.zeros((240, 320, 3), np.uint8),
+        "prompt": "test",
+    }
+    for dimension in (10, 24, 30, 31, 32):
+        output = transform({**base, "state": np.zeros(dimension, np.float32)})
+        assert output["state"].shape == (dimension,)
+    for dimension in (0, 9, 29, 33):
+        with pytest.raises(ValueError, match="state must be finite shape"):
+            transform({**base, "state": np.zeros(dimension, np.float32)})
 
 
 def test_failure_like_small_reversals_do_not_accumulate_progress():
