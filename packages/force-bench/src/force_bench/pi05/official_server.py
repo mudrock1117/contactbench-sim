@@ -35,13 +35,14 @@ def main(argv=None):
         STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31,
         STATE_CONTRACT_RECOVERY32, STATE_CONTRACT_PERSISTENCE32),
         default=STATE_CONTRACT_LEGACY)
+    p.add_argument("--temporal-history", action="store_true")
     a = p.parse_args(argv)
     configured_hz = int(TASK_SPECS[a.task]["policy_hz"] if a.policy_hz is None else a.policy_hz)
     config, policy = load_policy(
         a.profile, a.checkpoint, device=a.device,
         data_path=a.data, model_root=a.model_root,
         task=a.task, split_manifest=a.split_manifest, policy_hz=a.policy_hz,
-        state_contract=a.state_contract)
+        state_contract=a.state_contract, temporal_history=a.temporal_history)
     print(json.dumps({
         "event": "ready", "port": a.port,
         "implementation": "Physical-Intelligence/openpi@15a9616",
@@ -49,6 +50,8 @@ def main(argv=None):
         "task": a.task, "prompt": TASK_SPECS[a.task]["prompt"],
         "state_contract": a.state_contract,
         "state_dim": state_dim_for_contract(a.state_contract),
+        "temporal_history_enabled": bool(a.temporal_history),
+        "history_shape": [48, 7] if a.temporal_history else None,
     }), flush=True)
     with socket.socket() as listener:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -104,11 +107,17 @@ def main(argv=None):
                                 f"state dimension mismatch: expected={expected_dim}, "
                                 f"actual={state.shape}, contract={a.state_contract!r}, "
                                 f"asset_id={config.data.asset_id!r}")
-                        result = policy.infer({
+                        policy_input = {
                             "wrist_rgb": wrist.transpose(1, 2, 0),
                             "state": state,
                             "prompt": TASK_SPECS[a.task]["prompt"],
-                        })
+                        }
+                        if a.temporal_history:
+                            history = np.asarray(request.get("history"), np.float32)
+                            if history.shape != (48, 7) or not np.isfinite(history).all():
+                                raise ValueError(f"history must be finite [48,7], got {history.shape}")
+                            policy_input["history"] = history
+                        result = policy.infer(policy_input)
                         actions = np.asarray(result["actions"], np.float32)
                         if actions.shape != (32, 10) or not np.isfinite(actions).all():
                             raise ValueError(f"invalid actions {actions.shape}")

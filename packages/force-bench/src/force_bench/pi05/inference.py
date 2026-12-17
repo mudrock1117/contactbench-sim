@@ -9,7 +9,7 @@ from .config import (ASSET_ID, ALLEN_KEY_ASSET_ID, ALLEN_KEY_ASSET_ID_12HZ,
                      R3A1_PROGRESS24_ASSET_ID, R3A2_CYCLE30_ASSET_ID,
                      R3A3_QUALIFIED31_ASSET_ID,
                      R3B1_RECOVERY32_ASSET_ID,
-                     R3C1_PERSISTENCE32_ASSET_ID,
+                     R3C1_PERSISTENCE32_ASSET_ID, R4A1_HISTORY48_ASSET_ID,
                      DEFAULT_DATA, DEFAULT_MODEL_ROOT, make_config)
 from .progress_memory import (
     PROGRESS_MEMORY_VERSION, STATE_CONTRACT_LEGACY,
@@ -47,6 +47,7 @@ def _validate_protocol_metadata(
     expected_dataset_identity=None,
     expected_split_manifest_identity=None,
     expected_state_contract=STATE_CONTRACT_LEGACY,
+    expected_temporal_history=False,
 ):
     expected_state_contract = str(expected_state_contract)
     expected = {
@@ -103,6 +104,17 @@ def _validate_protocol_metadata(
         })
         validate_negative_reset_calibration(
             protocol.get("negative_reset_calibration"))
+    if expected_temporal_history:
+        expected.update({
+            "temporal_history_enabled": True,
+            "temporal_history_version": "measured_proprio_history48_v1",
+            "temporal_encoder_version": "causal_gru64_last_valid_prefix_zero_injection_v1",
+            "temporal_history_length": 48,
+            "temporal_history_dim": 7,
+            "temporal_history_hz": 24,
+            "temporal_history_fit_split": "train",
+            "temporal_history_seed35_read": False,
+        })
     if expected_task is not None:
         expected["task"] = str(expected_task)
     missing = sorted(set(expected) - set(protocol))
@@ -161,6 +173,7 @@ def _validate_stats(
     expected_dataset_identity=None,
     expected_split_manifest_identity=None,
     expected_state_contract=STATE_CONTRACT_LEGACY,
+    expected_temporal_history=False,
 ):
     activate_openpi()
     from openpi.shared import normalize
@@ -180,11 +193,14 @@ def _validate_stats(
                 expected_dataset_identity=expected_dataset_identity,
                 expected_split_manifest_identity=expected_split_manifest_identity,
                 expected_state_contract=expected_state_contract,
+                expected_temporal_history=expected_temporal_history,
             )
     expected = {
         "state": state_dim_for_contract(expected_state_contract),
         "actions": 10,
     }
+    if expected_temporal_history:
+        expected["history"] = 7
     for key, width in expected.items():
         if key not in stats:
             raise ValueError(f"checkpoint normalization is missing {key}")
@@ -200,16 +216,19 @@ def _validate_stats(
 def load_policy(config_profile, checkpoint, *, device=None,
                 data_path=DEFAULT_DATA, model_root=DEFAULT_MODEL_ROOT,
                 task="retrieve_card_from_deck", split_manifest=None, policy_hz=None,
-                state_contract=STATE_CONTRACT_LEGACY):
+                state_contract=STATE_CONTRACT_LEGACY,
+                temporal_history=False):
     activate_openpi()
     from openpi.policies import policy_config
     profile = str(config_profile)
     config = make_config(
         profile, exp_name="inference", data_path=data_path,
         model_root=model_root, task=task, split_manifest=split_manifest,
-        policy_hz=policy_hz, state_contract=state_contract)
+        policy_hz=policy_hz, state_contract=state_contract,
+        temporal_history=temporal_history)
     resolved_hz = int(config.policy_metadata["policy_hz"])
-    asset_id = ((R3C1_PERSISTENCE32_ASSET_ID
+    asset_id = (R4A1_HISTORY48_ASSET_ID if temporal_history else
+                (R3C1_PERSISTENCE32_ASSET_ID
                  if state_contract == STATE_CONTRACT_PERSISTENCE32
                  else R3B1_RECOVERY32_ASSET_ID
                  if state_contract == STATE_CONTRACT_RECOVERY32
@@ -228,7 +247,8 @@ def load_policy(config_profile, checkpoint, *, device=None,
     stats = _validate_stats(
         checkpoint, asset_id, resolved_hz, task,
         dataset_identity, manifest_identity,
-        expected_state_contract=state_contract)
+        expected_state_contract=state_contract,
+        expected_temporal_history=temporal_history)
     policy = policy_config.create_trained_policy(
         config, checkpoint,
         default_prompt=config.data.prompt,

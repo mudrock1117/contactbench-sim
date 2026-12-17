@@ -32,6 +32,7 @@ from .qualified_cycle_recovery_memory import (
 from .directional_persistence_memory import (
     build_directional_persistence_memory, causal_directional_persistence_at,
 )
+from .temporal_history import causal_history_at
 
 CARD_PROMPT = "pick up the thin object on the table"
 ALLEN_KEY_PROMPT = "tighten the screw with the Allen key."
@@ -51,9 +52,12 @@ PHYSICS_HZ = 60
 class ContactBenchPi05Dataset:
     """One causal wrist observation and 32 fixed-anchor 10D EEF targets."""
 
-    def __init__(self, data_path, *, success_only=True, prompt=None, task="retrieve_card_from_deck", policy_hz=None, split_manifest=None, split="train", state_contract=STATE_CONTRACT_LEGACY, cycle_axis=None, qualified_cycle_calibration=None, negative_reset_calibration=None):
+    def __init__(self, data_path, *, success_only=True, prompt=None, task="retrieve_card_from_deck", policy_hz=None, split_manifest=None, split="train", state_contract=STATE_CONTRACT_LEGACY, cycle_axis=None, qualified_cycle_calibration=None, negative_reset_calibration=None, temporal_history=False):
         state_contract = str(state_contract)
         state_dim_for_contract(state_contract)
+        temporal_history = bool(temporal_history)
+        if temporal_history and state_contract != STATE_CONTRACT_QUALIFIED31:
+            raise ValueError("R4-A1 history requires the unchanged R3-A3 31D state contract")
         memory_contract = state_contract in (
             STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
             STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32,
@@ -119,6 +123,7 @@ class ContactBenchPi05Dataset:
         self.cycle_axis = None if cycle_axis is None else cycle_axis.copy()
         self.qualified_cycle_calibration = qualified_cycle_calibration
         self.negative_reset_calibration = negative_reset_calibration
+        self.temporal_history = temporal_history
         for item in self.base.episodes:
             ep = item["episode"]
             if (memory_contract
@@ -223,6 +228,15 @@ class ContactBenchPi05Dataset:
             state = state10
         if state.shape != (self.state_dim,):
             raise RuntimeError(f"state contract produced invalid shape {state.shape}")
+        history = None
+        if self.temporal_history:
+            count = len(ep["actions"])
+            history, _ = causal_history_at(
+                ep["action_anchor_tcp_pose_world_xyzw"][:count],
+                ep["action_anchor_gripper_width_m"][:count],
+                ep["timestamps"][:count], anchor_s,
+                policy_hz=self.policy_hz,
+                sampling_protocol=self.timing.sampling_protocol)
         rgb = np.asarray(sample["rgb"], dtype=np.uint8)
         if rgb.shape != (1, 3, 240, 320):
             raise ValueError(f"expected causal wrist RGB [1,3,240,320], got {rgb.shape}")
@@ -230,7 +244,7 @@ class ContactBenchPi05Dataset:
         rgb_timestamp = float(np.asarray(sample["rgb_timestamp"])[-1])
         if rgb_timestamp > anchor_s + 1e-12:
             raise ValueError("future wrist image selected for pi0.5")
-        return {
+        result = {
             "wrist_rgb": image,
             "state": state,
             "actions": actions,
@@ -249,6 +263,9 @@ class ContactBenchPi05Dataset:
                 np.int64(-1) if cycle_index is None else np.int64(cycle_index)),
             "rgb_hz": np.float32(24.0),
         }
+        if history is not None:
+            result["history"] = history
+        return result
 
 
 activate_openpi()
@@ -286,6 +303,8 @@ class ContactBenchInputs(transforms.DataTransformFn):
             },
             "prompt": data.get("prompt", PROMPT),
         }
+        if "history" in data:
+            result["history"] = np.asarray(data["history"], dtype=np.float32)
         if "actions" in data:
             actions = np.asarray(data["actions"], dtype=np.float32)
             if actions.shape[-2:] != (ACTION_HORIZON, ACTION_DIM):

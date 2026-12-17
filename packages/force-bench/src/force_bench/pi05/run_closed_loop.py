@@ -16,6 +16,7 @@ from force_bench.policy.evaluation import CardRetrievalPolicyEvaluator, AllenKey
 from force_bench.robot.eef_action import pose_xyzw_to_matrix, relative_eef_history
 from .closed_loop_diagnostics import (
     Pi05ClosedLoopDiagnostics, decoded_targets)
+from .temporal_history import TemporalHistoryBuffer
 from .progress_memory import (
     MeasuredPathMemory, STATE_CONTRACT_LEGACY,
     STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
@@ -92,7 +93,7 @@ def _model_input(observation, *, state_contract=STATE_CONTRACT_LEGACY, memory=No
     return rgb, state, stream
 
 
-def _request(conn, observation, policy_hz, *, state_contract=STATE_CONTRACT_LEGACY, memory=None, cycle_memory=None, qualified_cycle_memory=None, recovery_memory=None, persistence_memory=None, cycle_axis=None):
+def _request(conn, observation, policy_hz, *, state_contract=STATE_CONTRACT_LEGACY, memory=None, cycle_memory=None, qualified_cycle_memory=None, recovery_memory=None, persistence_memory=None, cycle_axis=None, temporal_history=None):
     rgb, state, stream = _model_input(
         observation, state_contract=state_contract, memory=memory,
         cycle_memory=cycle_memory,
@@ -107,6 +108,7 @@ def _request(conn, observation, policy_hz, *, state_contract=STATE_CONTRACT_LEGA
         "cycle_axis": (
             np.empty((0,), dtype=np.float32)
             if cycle_axis is None else np.asarray(cycle_axis, dtype=np.float32)),
+        **({} if temporal_history is None else {"history": temporal_history.snapshot()}),
     })
     response = receive_arrays(conn)
     elapsed = time.perf_counter() - started
@@ -242,6 +244,7 @@ def main(argv=None):
         STATE_CONTRACT_RECOVERY32, STATE_CONTRACT_PERSISTENCE32),
         default=STATE_CONTRACT_LEGACY)
     p.add_argument("--cycle-protocol")
+    p.add_argument("--temporal-history", action="store_true")
     p.add_argument("--max-fast-steps", type=int)
     p.add_argument("--time-limit-s", type=float, default=60.0)
     p.add_argument("--strict-qa", action="store_true")
@@ -305,6 +308,7 @@ def main(argv=None):
         "strict_qa_requested": bool(a.strict_qa),
         "state_contract": a.state_contract,
         "state_dim": state_dim_for_contract(a.state_contract),
+        "temporal_history_enabled": bool(a.temporal_history),
     }
     failure = None
     full_state_recorder = None
@@ -313,6 +317,7 @@ def main(argv=None):
     qualified_cycle_memory = None
     recovery_memory = None
     persistence_memory = None
+    temporal_history = None
     full_state_path = (
         Path(a.output) / "rollout_states.npz"
         if a.record_full_state else None)
@@ -322,6 +327,14 @@ def main(argv=None):
     }
     try:
         observation = env.reset()
+        if a.temporal_history:
+            if a.state_contract != STATE_CONTRACT_QUALIFIED31 or policy_hz != 24:
+                raise ValueError("R4-A1 requires 24 Hz R3-A3 31D state")
+            temporal_history = TemporalHistoryBuffer()
+            temporal_history.reset()
+            temporal_history.update(
+                observation["tcp_pose_world_xyzw"],
+                float(observation["robot_joint_position"][7:9].sum()))
         if a.state_contract in (STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
                                  STATE_CONTRACT_QUALIFIED31, STATE_CONTRACT_RECOVERY32,
                                  STATE_CONTRACT_PERSISTENCE32):
@@ -401,7 +414,8 @@ def main(argv=None):
                 qualified_cycle_memory=qualified_cycle_memory,
                 recovery_memory=recovery_memory,
                 persistence_memory=persistence_memory,
-                cycle_axis=cycle_axis)
+                cycle_axis=cycle_axis,
+                temporal_history=temporal_history)
             targets = target_widths = None
             if writer is not None:
                 targets, target_widths = decoded_targets(anchor, actions)
@@ -437,6 +451,10 @@ def main(argv=None):
                         actual_gripper_after=width_after,
                         info=info, observation=observation)
                     writer.fixed_rgb(observation)
+                if temporal_history is not None:
+                    temporal_history.update(
+                        observation["tcp_pose_world_xyzw"],
+                        float(observation["robot_joint_position"][7:9].sum()))
                 executed += 1
                 print(json.dumps({
                     "event": "fast_step", "step": executed,
@@ -460,6 +478,7 @@ def main(argv=None):
             "task": a.scene, "strict_qa_requested": bool(a.strict_qa),
             "state_contract": a.state_contract,
             "state_dim": state_dim_for_contract(a.state_contract),
+            "temporal_history_enabled": bool(a.temporal_history),
             "rollout_states": (
                 str(full_state_path) if full_state_path is not None else None),
             **last_outcome,

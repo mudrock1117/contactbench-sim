@@ -31,24 +31,29 @@ def main(argv=None):
         STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31,
         STATE_CONTRACT_RECOVERY32, STATE_CONTRACT_PERSISTENCE32),
         default=STATE_CONTRACT_LEGACY)
+    p.add_argument("--temporal-history", action="store_true")
     a = p.parse_args(argv)
     config, policy = load_policy(
         a.profile, a.checkpoint, device=a.device,
         data_path=a.data, model_root=a.model_root,
         task=a.task, split_manifest=a.split_manifest, policy_hz=a.policy_hz,
-        state_contract=a.state_contract)
+        state_contract=a.state_contract, temporal_history=a.temporal_history)
     item = ContactBenchPi05Dataset(
         a.data, task=a.task, policy_hz=a.policy_hz,
         split_manifest=a.split_manifest, split=a.split,
         state_contract=a.state_contract,
         cycle_axis=config.data.cycle_axis,
         qualified_cycle_calibration=config.data.qualified_cycle_calibration,
-        negative_reset_calibration=config.data.negative_reset_calibration)[0]
-    result = policy.infer({
+        negative_reset_calibration=config.data.negative_reset_calibration,
+        temporal_history=a.temporal_history)[0]
+    policy_input = {
         "wrist_rgb": item["wrist_rgb"],
         "state": item["state"],
         "prompt": item["prompt"],
-    })
+    }
+    if a.temporal_history:
+        policy_input["history"] = item["history"]
+    result = policy.infer(policy_input)
     actions = np.asarray(result["actions"], np.float32)
     if actions.shape != (32, 10) or not np.isfinite(actions).all():
         raise RuntimeError(f"invalid pi0.5 action output {actions.shape}")

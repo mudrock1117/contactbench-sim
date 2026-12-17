@@ -11,6 +11,7 @@ from .config import (ASSET_ID, ALLEN_KEY_ASSET_ID, ALLEN_KEY_ASSET_ID_12HZ,
                      R3A3_QUALIFIED31_ASSET_ID,
                      R3B1_RECOVERY32_ASSET_ID,
                      R3C1_PERSISTENCE32_ASSET_ID,
+                     R4A1_HISTORY48_ASSET_ID,
                      DEFAULT_DATA, DEFAULT_MODEL_ROOT)
 from .dataset import ContactBenchInputs, ContactBenchPi05Dataset
 from .official import activate_openpi
@@ -37,6 +38,11 @@ from .qualified_cycle_recovery_memory import (
 )
 from .directional_persistence_memory import (
     DIRECTIONAL_PERSISTENCE_MEMORY_VERSION,
+)
+from .temporal_history import (
+    TEMPORAL_HISTORY_VERSION, TEMPORAL_HISTORY_LENGTH,
+    TEMPORAL_HISTORY_DIM, TEMPORAL_HISTORY_HZ, TEMPORAL_HISTORY_SIGNALS,
+    TEMPORAL_ENCODER_VERSION,
 )
 
 
@@ -80,6 +86,7 @@ def main(argv=None):
         STATE_CONTRACT_CYCLE30, STATE_CONTRACT_QUALIFIED31,
         STATE_CONTRACT_RECOVERY32),
         default=STATE_CONTRACT_LEGACY)
+    p.add_argument("--temporal-history", action="store_true")
     a = p.parse_args(argv)
     activate_openpi()
     from openpi.models import model
@@ -118,15 +125,23 @@ def main(argv=None):
         **dataset_kwargs, state_contract=a.state_contract,
         cycle_axis=cycle_axis,
         qualified_cycle_calibration=qualified_cycle_calibration,
-        negative_reset_calibration=negative_reset_calibration)
+        negative_reset_calibration=negative_reset_calibration,
+        temporal_history=a.temporal_history)
     stats = {"state": normalize.RunningStats(),
              "actions": normalize.RunningStats()}
+    if a.temporal_history:
+        stats["history"] = normalize.RunningStats()
     for index in range(len(dataset)):
         item = transform(dataset[index])
         stats["state"].update(np.asarray(item["state"], np.float32))
         stats["actions"].update(np.asarray(item["actions"], np.float32))
+        if a.temporal_history:
+            # The latest row contributes each real policy delta once; left
+            # padding rows are never included in fitted statistics.
+            stats["history"].update(np.asarray(item["history"][-1], np.float32))
     result = {key: value.get_statistics() for key, value in stats.items()}
-    asset_id = ((R3C1_PERSISTENCE32_ASSET_ID
+    asset_id = (R4A1_HISTORY48_ASSET_ID if a.temporal_history else
+                (R3C1_PERSISTENCE32_ASSET_ID
                  if a.state_contract == STATE_CONTRACT_PERSISTENCE32
                  else R3B1_RECOVERY32_ASSET_ID
                  if a.state_contract == STATE_CONTRACT_RECOVERY32
@@ -159,6 +174,18 @@ def main(argv=None):
         "seed35_read": False,
         "state_dim": state_dim_for_contract(a.state_contract),
         "state_contract": a.state_contract,
+        "temporal_history_enabled": bool(a.temporal_history),
+        "temporal_history_version": TEMPORAL_HISTORY_VERSION if a.temporal_history else None,
+        "temporal_encoder_version": TEMPORAL_ENCODER_VERSION if a.temporal_history else None,
+        "temporal_history_length": TEMPORAL_HISTORY_LENGTH if a.temporal_history else None,
+        "temporal_history_dim": TEMPORAL_HISTORY_DIM if a.temporal_history else None,
+        "temporal_history_hz": TEMPORAL_HISTORY_HZ if a.temporal_history else None,
+        "temporal_history_signals": list(TEMPORAL_HISTORY_SIGNALS) if a.temporal_history else None,
+        "temporal_history_rotation_convention": "log(R_prev.T@R_current)_rotvec_rad" if a.temporal_history else None,
+        "temporal_history_fit_split": "train" if a.temporal_history else None,
+        "temporal_history_seed35_read": False if a.temporal_history else None,
+        "temporal_history_shared_lag_stats": True if a.temporal_history else None,
+        "temporal_history_padding_in_stats": False if a.temporal_history else None,
         "progress_memory_version": (
             PROGRESS_MEMORY_VERSION
             if a.state_contract in (
@@ -246,7 +273,8 @@ def main(argv=None):
         "state_contract": a.state_contract,
         "action_shape": [32, 10], "fit_split": "train_episodes_only",
         "task": a.task, "asset_id": asset_id, "policy_hz": dataset.policy_hz,
-        "physics_hz": 60, "sampling_protocol": dataset.timing.sampling_protocol})
+        "physics_hz": 60, "sampling_protocol": dataset.timing.sampling_protocol,
+        "history_shape": [48, 7] if a.temporal_history else None})
     return 0
 
 

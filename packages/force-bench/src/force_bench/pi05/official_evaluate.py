@@ -126,11 +126,14 @@ def evaluate_dataset(policy, dataset, *, random_seed=0, progress_every=25,
         item = dataset[index]
         identity = _identity(dataset, index, item)
         try:
-            result = policy.infer({
+            policy_input = {
                 "wrist_rgb": item["wrist_rgb"],
                 "state": item["state"],
                 "prompt": item["prompt"],
-            })
+            }
+            if "history" in item:
+                policy_input["history"] = item["history"]
+            result = policy.infer(policy_input)
             predicted = np.asarray(result["actions"], dtype=np.float32)
             errors = action_errors(predicted, item["actions"])
         except Exception as error:
@@ -337,6 +340,7 @@ def main(argv=None):
         help="expert/predicted total gripper width release threshold in metres")
     parser.add_argument("--device")
     parser.add_argument("--output", required=True)
+    parser.add_argument("--temporal-history", action="store_true")
     args = parser.parse_args(argv)
     if args.task != "tighten_screw_with_allen_key_from_table":
         raise ValueError("this evaluator is scoped to the Allen Key task")
@@ -349,7 +353,7 @@ def main(argv=None):
         args.profile, args.checkpoint, device=args.device,
         data_path=args.data, model_root=args.model_root,
         task=args.task, split_manifest=args.split_manifest,
-        policy_hz=args.policy_hz, state_contract=args.state_contract)
+        policy_hz=args.policy_hz, state_contract=args.state_contract, temporal_history=args.temporal_history)
     split = args.phase_split if args.phase_evaluation else "validation"
     dataset = ContactBenchPi05Dataset(
         args.data, task=args.task, policy_hz=args.policy_hz,
@@ -357,7 +361,8 @@ def main(argv=None):
         state_contract=args.state_contract,
         cycle_axis=config.data.cycle_axis,
         qualified_cycle_calibration=config.data.qualified_cycle_calibration,
-        negative_reset_calibration=config.data.negative_reset_calibration)
+        negative_reset_calibration=config.data.negative_reset_calibration,
+        temporal_history=args.temporal_history)
     if not args.phase_evaluation and len(dataset) != args.expected_windows:
         raise ValueError(
             f"validation window count mismatch: expected "
@@ -382,6 +387,7 @@ def main(argv=None):
         "sampling_protocol": protocol["sampling_protocol"],
         "state_contract": args.state_contract,
         "state_dim": int(dataset.state_dim),
+        "temporal_history_enabled": bool(args.temporal_history),
     }
     if args.phase_evaluation:
         from .phase_evaluation import (

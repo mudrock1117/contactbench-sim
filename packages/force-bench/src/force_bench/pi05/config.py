@@ -33,6 +33,11 @@ from .directional_persistence_memory import (
     DIRECTIONAL_PERSISTENCE_MEMORY_VERSION,
 )
 from .official import activate_openpi
+from .temporal_history import (
+    TEMPORAL_HISTORY_VERSION, TEMPORAL_HISTORY_LENGTH,
+    TEMPORAL_HISTORY_DIM, TEMPORAL_HISTORY_HZ, TEMPORAL_HISTORY_SIGNALS,
+    TEMPORAL_ENCODER_VERSION,
+)
 
 DEFAULT_MODEL_ROOT = Path("/home/zdh/contactbench_models/pi05")
 DEFAULT_DATA = Path("outputs/datasets/card_multimodal_a4")
@@ -44,12 +49,18 @@ R3A2_CYCLE30_ASSET_ID = "contactbench_allen_key_r3a2_cycle30_24hz"
 R3A3_QUALIFIED31_ASSET_ID = "contactbench_allen_key_r3a3_qualified_cycle31_24hz"
 R3B1_RECOVERY32_ASSET_ID = "contactbench_allen_key_r3b1_qualified_cycle_recovery32_24hz"
 R3C1_PERSISTENCE32_ASSET_ID = "contactbench_allen_key_r3c1_qualified_cycle_persistence32_24hz"
+R4A1_HISTORY48_ASSET_ID = "contactbench_allen_key_r4a1_history48_24hz"
 PROFILE_CHOICES = ("smoke", "smoke_no_ema", "smoke_lora", "paper", "paper_lora")
 SMOKE_PROFILES = frozenset(("smoke", "smoke_no_ema", "smoke_lora"))
 LORA_PROFILES = frozenset(("smoke_lora", "paper_lora"))
 
 
 activate_openpi()
+from .temporal_model import (
+    TemporalPi05Config,
+    PrepareTemporalHistoryInput,
+)
+from .temporal_weight_loader import R4A1WarmStartWeightLoader
 from openpi import transforms
 from openpi.models import pi0_config
 from openpi.shared import normalize
@@ -98,14 +109,23 @@ def _strict_model_transforms(model_config, prompt):
         else item
         for item in group.inputs
     )
+    if isinstance(model_config, TemporalPi05Config):
+        inputs = tuple(
+            PrepareTemporalHistoryInput(model_config.action_dim)
+            if isinstance(item, transforms.PadStatesAndActions) else item
+            for item in inputs)
     return dataclasses.replace(group, inputs=inputs)
 
 
 
 
-def _asset_id(task, policy_hz, state_contract):
+def _asset_id(task, policy_hz, state_contract, temporal_history=False):
     if not task.startswith("tighten_screw"):
         return ASSET_ID
+    if temporal_history:
+        if policy_hz != 24 or state_contract != STATE_CONTRACT_QUALIFIED31:
+            raise ValueError("R4-A1 history requires 24 Hz and unchanged R3-A3 31D state")
+        return R4A1_HISTORY48_ASSET_ID
     if state_contract == STATE_CONTRACT_PERSISTENCE32:
         if policy_hz != 24:
             raise ValueError("R3-C1 persistence state contract requires 24 Hz")
@@ -226,6 +246,7 @@ class ContactBenchDataFactory:
     cycle_axis: tuple[float, float, float] | None = None
     qualified_cycle_calibration: dict | None = None
     negative_reset_calibration: dict | None = None
+    temporal_history: bool = False
 
     def create(self, assets_dirs, model_config):
         stats = None
@@ -254,9 +275,12 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
                 policy_hz=None, batch_size=None, num_train_steps=None,
                 num_workers=None, save_interval=None, log_interval=None,
                 state_contract=STATE_CONTRACT_LEGACY,
-                warm_start_checkpoint=None):
+                warm_start_checkpoint=None, temporal_history=False):
     state_contract = str(state_contract)
     state_dim = state_dim_for_contract(state_contract)
+    temporal_history = bool(temporal_history)
+    if temporal_history and (state_contract != STATE_CONTRACT_QUALIFIED31 or task != "tighten_screw_with_allen_key_from_table"):
+        raise ValueError("R4-A1 requires Allen Key R3-A3 31D state")
     if state_contract in (STATE_CONTRACT_PROGRESS24, STATE_CONTRACT_CYCLE30,
                           STATE_CONTRACT_QUALIFIED31,
                           STATE_CONTRACT_RECOVERY32,
@@ -311,7 +335,7 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
     if not 0 <= warmup_steps < total_steps:
         raise ValueError("warmup_steps must be smaller than num_train_steps")
 
-    asset_id = _asset_id(task, policy_hz, state_contract)
+    asset_id = _asset_id(task, policy_hz, state_contract, temporal_history)
     assets_dir = root / "assets"
     cycle_axis = _load_cycle_axis(assets_dir, asset_id, state_contract)
     qualified_cycle_calibration = _load_qualified_calibration(
@@ -319,7 +343,8 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
     negative_reset_calibration = _load_negative_reset_calibration(
         assets_dir, asset_id, state_contract)
 
-    model_config = pi0_config.Pi0Config(
+    model_config_cls = TemporalPi05Config if temporal_history else pi0_config.Pi0Config
+    model_config = model_config_cls(
         pi05=True, action_dim=MODEL_ACTION_DIM,
         action_horizon=ACTION_HORIZON,
         paligemma_variant="gemma_2b_lora" if lora else "gemma_2b",
@@ -329,9 +354,12 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
         project_name="contactbench-pi05",
         exp_name=str(exp_name),
         model=model_config,
-        weight_loader=weight_loaders.CheckpointWeightLoader(
-            str(Path(warm_start_checkpoint) / "params") if warm_start_checkpoint is not None
-            else str(root / "pretrained" / "pi05_base" / "params")),
+        weight_loader=(R4A1WarmStartWeightLoader(
+            str(Path(warm_start_checkpoint) / "params"))
+            if temporal_history and warm_start_checkpoint is not None
+            else weight_loaders.CheckpointWeightLoader(
+                str(Path(warm_start_checkpoint) / "params") if warm_start_checkpoint is not None
+                else str(root / "pretrained" / "pi05_base" / "params"))),
         data=ContactBenchDataFactory(
             data_path=str(data_path), assets_dir=str(root / "assets"),
             prompt=task_spec["prompt"], task=task,
@@ -340,7 +368,8 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
             policy_hz=policy_hz, state_contract=state_contract,
             cycle_axis=cycle_axis,
             qualified_cycle_calibration=qualified_cycle_calibration,
-            negative_reset_calibration=negative_reset_calibration),
+            negative_reset_calibration=negative_reset_calibration,
+            temporal_history=temporal_history),
         assets_base_dir=str(root / "assets"),
         checkpoint_base_dir=str(root / "checkpoints"),
         seed=0,
@@ -383,6 +412,15 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
             "model_action_dim": 32,
             "state_dim": state_dim,
             "state_contract": state_contract,
+            "temporal_history_enabled": temporal_history,
+            "temporal_history_version": TEMPORAL_HISTORY_VERSION if temporal_history else None,
+            "temporal_encoder_version": TEMPORAL_ENCODER_VERSION if temporal_history else None,
+            "temporal_history_length": TEMPORAL_HISTORY_LENGTH if temporal_history else None,
+            "temporal_history_dim": TEMPORAL_HISTORY_DIM if temporal_history else None,
+            "temporal_history_hz": TEMPORAL_HISTORY_HZ if temporal_history else None,
+            "temporal_history_signals": list(TEMPORAL_HISTORY_SIGNALS) if temporal_history else None,
+            "temporal_history_fit_split": "train" if temporal_history else None,
+            "temporal_history_seed35_read": False if temporal_history else None,
             "progress_memory_version": (
                 PROGRESS_MEMORY_VERSION
                 if state_contract in (
@@ -467,7 +505,8 @@ def install_dataset_factory(config):
             state_contract=config.data.state_contract,
             cycle_axis=config.data.cycle_axis,
             qualified_cycle_calibration=config.data.qualified_cycle_calibration,
-            negative_reset_calibration=config.data.negative_reset_calibration)
+            negative_reset_calibration=config.data.negative_reset_calibration,
+            temporal_history=config.data.temporal_history)
 
     data_loader.create_torch_dataset = create_torch_dataset
     return config

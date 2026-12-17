@@ -48,6 +48,11 @@ def _training_contract(profile, config):
         "warm_start_checkpoint": config.policy_metadata["warm_start_checkpoint"],
         "optimizer_restored": False,
         "normalizer_restored": False,
+        "temporal_history_enabled": bool(config.policy_metadata.get("temporal_history_enabled", False)),
+        "temporal_history_version": config.policy_metadata.get("temporal_history_version"),
+        "temporal_encoder_version": config.policy_metadata.get("temporal_encoder_version"),
+        "temporal_history_length": config.policy_metadata.get("temporal_history_length"),
+        "temporal_history_dim": config.policy_metadata.get("temporal_history_dim"),
     }
     if config.policy_metadata["state_contract"] == STATE_CONTRACT_CYCLE30:
         contract.update({
@@ -106,6 +111,7 @@ def _load_and_validate_protocol(config):
         expected_policy_hz=config.policy_metadata["policy_hz"],
         expected_task=config.policy_metadata["task"],
         expected_state_contract=config.policy_metadata["state_contract"],
+        expected_temporal_history=config.policy_metadata.get("temporal_history_enabled", False),
     )
     expected_dataset = str(Path(config.data.data_path).resolve())
     expected_manifest = (
@@ -235,7 +241,11 @@ def main(argv=None):
         STATE_CONTRACT_RECOVERY32, STATE_CONTRACT_PERSISTENCE32),
         default=STATE_CONTRACT_LEGACY)
     p.add_argument("--warm-start-model")
+    p.add_argument("--temporal-history", action="store_true",
+                   help="Enable the isolated R4-A1 [48,7] history-token contract")
     a = p.parse_args(argv)
+    if a.temporal_history and not a.resume and a.warm_start_model is None:
+        p.error("R4-A1 new experiments require --warm-start-model R3_A3_CHECKPOINT")
     root = activate_openpi()
     config = install_dataset_factory(make_config(
         a.profile, exp_name=a.exp_name, data_path=a.data,
@@ -244,7 +254,8 @@ def main(argv=None):
         batch_size=a.batch_size, num_train_steps=a.num_train_steps,
         num_workers=a.num_workers, save_interval=a.save_interval,
         log_interval=a.log_interval, state_contract=a.state_contract,
-        warm_start_checkpoint=a.warm_start_model))
+        warm_start_checkpoint=a.warm_start_model,
+        temporal_history=a.temporal_history))
     protocol = _load_and_validate_protocol(config)
     training_contract = _validate_resume_contract(
         config, _training_contract(a.profile, config))
@@ -258,6 +269,8 @@ def main(argv=None):
         "normalizer_restored": False,
         "state_contract": config.policy_metadata["state_contract"],
         "state_dim": config.policy_metadata["state_dim"],
+        "temporal_history_enabled": config.policy_metadata.get("temporal_history_enabled", False),
+        "temporal_history_shape": ([48, 7] if config.policy_metadata.get("temporal_history_enabled") else None),
     }), flush=True)
     _install_checkpoint_asset_saver(protocol, training_contract)
     os.environ.setdefault("XLA_PYTHON_CLIENT_MEM_FRACTION", "0.90")

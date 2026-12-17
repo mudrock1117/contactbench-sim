@@ -161,11 +161,14 @@ def evaluate_phase_windows(policy, dataset, selections, *,
             raise RuntimeError("selected dataset timestamp changed during loading")
         if float(item["rgb_timestamp"]) > float(item["timestamp"]) + 1.0e-12:
             raise RuntimeError("phase evaluation selected a future RGB frame")
-        prediction = policy.infer({
+        policy_input = {
             "wrist_rgb": item["wrist_rgb"],
             "state": item["state"],
             "prompt": item["prompt"],
-        })
+        }
+        if "history" in item:
+            policy_input["history"] = item["history"]
+        prediction = policy.infer(policy_input)
         predicted = np.asarray(prediction["actions"], dtype=np.float32)
         expert = np.asarray(item["actions"], dtype=np.float32)
         action_errors(predicted, expert)
