@@ -36,6 +36,7 @@ from .directional_persistence_memory import (
     DIRECTIONAL_PERSISTENCE_MEMORY_VERSION,
 )
 from .official import activate_openpi
+from .temporal_model import TemporalPolicy
 
 
 def _validate_protocol_metadata(
@@ -254,4 +255,6 @@ def load_policy(config_profile, checkpoint, *, device=None,
         default_prompt=config.data.prompt,
         norm_stats=stats,
         pytorch_device=device)
+    if temporal_history:
+        policy = TemporalPolicy.from_policy(policy)
     return config, policy

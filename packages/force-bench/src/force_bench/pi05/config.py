@@ -59,6 +59,7 @@ activate_openpi()
 from .temporal_model import (
     TemporalPi05Config,
     PrepareTemporalHistoryInput,
+    install_temporal_data_loader_transport,
 )
 from .temporal_weight_loader import R4A1WarmStartWeightLoader
 from openpi import transforms
@@ -492,6 +493,8 @@ def make_config(profile, *, exp_name, data_path=DEFAULT_DATA,
 def install_dataset_factory(config):
     """Inject only the raw dataset; retain official transforms and loaders."""
     from openpi.training import data_loader
+    if config.data.temporal_history:
+        install_temporal_data_loader_transport()
     data_path = config.data.data_path
     prompt = config.data.prompt
 

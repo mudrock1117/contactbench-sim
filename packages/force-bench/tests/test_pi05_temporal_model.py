@@ -2,29 +2,126 @@ import numpy as np
 import pytest
 
 pytest.importorskip("jax")
+import jax
 import jax.numpy as jnp
 
+from openpi.models import model as openpi_model
 from force_bench.pi05.temporal_model import (
     PrepareTemporalHistoryInput,
+    TemporalObservation,
+    TemporalPi05Config,
+    install_temporal_data_loader_transport,
     inject_last_valid_token,
 )
 from force_bench.pi05.temporal_weight_loader import R4A1WarmStartWeightLoader
 
 
-def test_history_does_not_replace_prompt_state_until_after_tokenization():
+def _transformed_sample():
     transform = PrepareTemporalHistoryInput(32)
-    data = {
+    return transform({
         "state": np.arange(31, dtype=np.float32),
         "history": np.zeros((48, 7), np.float32),
         "tokenized_prompt": np.arange(8, dtype=np.int32),
         "tokenized_prompt_mask": np.ones(8, bool),
         "actions": np.zeros((32, 10), np.float32),
+    })
+
+
+def _batched_observation_dict(batch_size=4):
+    return {
+        "image": {
+            name: np.zeros((batch_size, 16, 16, 3), np.float32)
+            for name in openpi_model.IMAGE_KEYS
+        },
+        "image_mask": {
+            name: np.ones((batch_size,), bool)
+            for name in openpi_model.IMAGE_KEYS
+        },
+        "state": np.zeros((batch_size, 32), np.float32),
+        "tokenized_prompt": np.ones((batch_size, 8), np.int32),
+        "tokenized_prompt_mask": np.ones((batch_size, 8), bool),
+        "temporal_history": np.zeros((batch_size, 48, 7), np.float32),
+        "actions": np.zeros((batch_size, 32, 32), np.float32),
     }
-    output = transform(data)
-    assert output["state"].shape == (48, 7)
+
+
+def test_history_transport_preserves_a3_state_and_adds_separate_leaf():
+    output = _transformed_sample()
+    assert output["state"].shape == (32,)
+    assert output["temporal_history"].shape == (48, 7)
     assert output["actions"].shape == (32, 32)
+    np.testing.assert_array_equal(output["state"][:31], np.arange(31))
     np.testing.assert_array_equal(output["tokenized_prompt"], np.arange(8))
     assert "history" not in output
+
+
+def test_temporal_observation_from_dict_keeps_state_2d_and_history_3d():
+    batch = _batched_observation_dict()
+    observation = TemporalObservation.from_dict(batch)
+    assert observation.state.shape == (4, 32)
+    assert observation.state.ndim == 2
+    assert observation.temporal_history.shape == (4, 48, 7)
+    assert observation.temporal_history.ndim == 3
+
+
+def test_contactbench_loader_dispatch_reaches_previous_failure_path():
+    install_temporal_data_loader_transport()
+    from openpi.training import data_loader
+
+    loader = data_loader.DataLoaderImpl.__new__(
+        data_loader.DataLoaderImpl)
+    loader._data_loader = [_batched_observation_dict()]
+    observation, actions = next(iter(loader))
+    assert isinstance(observation, TemporalObservation)
+    assert observation.state.shape == (4, 32)
+    assert observation.temporal_history.shape == (4, 48, 7)
+    assert actions.shape == (4, 32, 32)
+
+
+def test_non_temporal_openpi_observation_contract_is_unchanged():
+    batch = _batched_observation_dict()
+    batch.pop("temporal_history")
+    observation = openpi_model.Observation.from_dict(batch)
+    assert type(observation) is openpi_model.Observation
+    assert observation.state.shape == (4, 32)
+
+
+def test_temporal_model_inputs_spec_and_compute_loss_transport():
+    config = TemporalPi05Config(
+        pi05=True,
+        action_dim=32,
+        action_horizon=32,
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+    )
+    observation_spec, action_spec = config.inputs_spec(batch_size=2)
+    assert observation_spec.state.shape == (2, 32)
+    assert observation_spec.temporal_history.shape == (2, 48, 7)
+    model = config.create(jax.random.key(0))
+    observation = jax.tree.map(
+        lambda spec: jnp.ones(spec.shape, spec.dtype),
+        observation_spec)
+    actions = jnp.zeros(action_spec.shape, action_spec.dtype)
+    loss = model.compute_loss(
+        jax.random.key(1), observation, actions, train=False)
+    assert loss.shape == (2, 32)
+    assert np.isfinite(np.asarray(loss)).all()
+
+
+def test_history_encoder_has_differentiable_input_path():
+    config = TemporalPi05Config(
+        pi05=True,
+        action_dim=32,
+        action_horizon=32,
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+    )
+    model = config.create(jax.random.key(2))
+    history = jnp.ones((1, 48, 7), jnp.float32)
+    tangent = jnp.full_like(history, 0.01)
+    _, derivative = jax.jvp(model.encode_history, (history,), (tangent,))
+    assert np.isfinite(np.asarray(derivative)).all()
+    assert np.any(np.asarray(derivative) != 0)
 
 
 def test_injection_uses_each_samples_last_valid_token_without_sequence_change():
@@ -83,4 +180,3 @@ def test_strict_a3_loader_rejects_non_r4_missing_and_shape_mismatch(monkeypatch)
                     "bias": np.zeros((2,), np.float32)}})
     with pytest.raises(ValueError, match="shape mismatch"):
         R4A1WarmStartWeightLoader("unused").load(reference)
-
