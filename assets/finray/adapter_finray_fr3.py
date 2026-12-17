@@ -110,7 +110,7 @@ def adapter(p: dict, lug: bool = False) -> cq.Workplane:
     pocket = box(-tx, tx, d["pocket_y0"], d["pocket_y1"], d["top_z"] - 1.0, d["pocket_bottom_z"])
     body = body.cut(pocket)
     try:
-        body = body.faces(f"<Z").edges(cq.selectors.BoxSelector(
+        body = body.faces("<Z").edges(cq.selectors.BoxSelector(
             (-tx - 0.01, d["pocket_y0"] - 0.01, d["top_z"] - 0.01),
             (tx + 0.01, d["pocket_y1"] + 0.01, d["top_z"] + 0.01))).chamfer(p["pocket_chamfer"])
     except Exception:

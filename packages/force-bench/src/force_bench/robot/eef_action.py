@@ -41,6 +41,26 @@ def pose_xyzw_to_matrix(pose):
                       [s*(x*z-y*w),s*(y*z+x*w),1-s*(x*x+y*y)]]
     return transform
 
+
+def encode_absolute_eef(target_world,gripper_width_m):
+    """World XYZ + world rotation6D + absolute gripper width."""
+    target_world=np.asarray(target_world,dtype=np.float64)
+    if target_world.shape!=(4,4) or not np.isfinite(target_world).all():
+        raise ValueError("absolute EEF target must be finite [4,4]")
+    return np.r_[target_world[:3,3],
+                 rotation_matrix_to_6d(target_world[:3,:3]),
+                 float(gripper_width_m)].astype(np.float32)
+
+
+def decode_absolute_eef(action):
+    action=np.asarray(action,dtype=np.float64)
+    if action.shape!=(10,) or not np.isfinite(action).all():
+        raise ValueError("absolute EEF action must be finite shape [10]")
+    target=np.eye(4)
+    target[:3,3]=action[:3]
+    target[:3,:3]=rotation_6d_to_matrix(action[3:9])
+    return target,float(action[9])
+
 def encode_relative_eef(anchor_world,target_world,gripper_width_m):
     anchor_world=np.asarray(anchor_world,dtype=np.float64)
     target_world=np.asarray(target_world,dtype=np.float64)

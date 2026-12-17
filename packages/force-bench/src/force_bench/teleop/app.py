@@ -206,7 +206,7 @@ def run_none(args, session):
     """Headless scripted session with camera snapshots."""
     from force_bench.teleop.camera import TeleopCamera
     from force_bench.teleop.inputs import script_by_name
-    from force_bench.teleop.verify import annotate, run_script
+    from force_bench.teleop.verify import run_script
     script = script_by_name(args.script or "gentle")
     out = Path(args.out) if args.out else _out_root() / args.scene / f"none_{args.script or 'gentle'}"
     out.mkdir(parents=True, exist_ok=True)

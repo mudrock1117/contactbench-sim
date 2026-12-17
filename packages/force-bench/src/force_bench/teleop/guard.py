@@ -104,7 +104,6 @@ Self-test:  python -m force_bench.teleop.guard --selftest    (no GPU / no scene 
 
 from __future__ import annotations
 
-import os
 import time
 from dataclasses import dataclass, field
 
@@ -1007,7 +1006,6 @@ def _selftest():
 
     # grip limiter: a hard squeeze against a 20 N pad reading opens up
     lim = GripForceLimiter(cfg)
-    w = 0.002
     for _ in range(200):
         w_out, gi = lim.limit(0.002, 20.0, 20.0)
     assert w_out > 0.002, w_out

@@ -116,7 +116,6 @@ class ChargerVariant(Variant):
         return self.t_cut_eff
 
     def criteria(self, rig, qa):
-        mod = self.mod
         L = np.array(self.ns["log"])
         t_a, dz_a = L[:, 0], L[:, 1]
         t0 = self.push_start()

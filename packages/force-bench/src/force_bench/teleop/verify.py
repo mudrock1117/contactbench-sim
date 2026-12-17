@@ -263,8 +263,6 @@ def _check_web(session, out_dir: Path, frames: int = 90) -> dict:
         chrome_thread = threading.Thread(target=chrome_runs, daemon=True)
         chrome_thread.start()
         frames = max(frames, 2400)      # keep the stream alive while chrome loads (stops early below)
-    t_stop = [None]
-
     def on_frame(i, tm):
         # end early once every consumer is done
         if not th.is_alive() and (chrome_thread is None or not chrome_thread.is_alive()) and i > 30:

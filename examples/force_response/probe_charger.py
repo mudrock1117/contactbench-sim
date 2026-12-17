@@ -148,8 +148,6 @@ def main():
     rows = []
     if a.substep_ramp:
         tgt_idx = int(rig.model.joint_target_q_start.numpy()[jp])
-        dt = 1.0 / rig.fps / rig.substeps
-
         class RampSolver:
             def __init__(self, inner):
                 self._inner, self.t = inner, 0.0

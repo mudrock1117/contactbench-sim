@@ -116,7 +116,6 @@ class Bench:
     def __init__(self, obj: str, cfg: GelSightConfig,
                  marker_cfg: HydroShearMarkerConfig | None = None,
                  skirt_sigma_mm: float = 1.2, blur_sigma: float = 1.1):
-        import trimesh
         from hydrogel.mesh import make_newton_mesh
 
         self.cfg = cfg

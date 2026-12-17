@@ -20,7 +20,6 @@ import json
 import subprocess
 import sys
 import time
-from pathlib import Path
 
 from force_bench.appendix_tasks.common import APPENDIX_OUT
 from force_bench.appendix_tasks.registry import APPENDIX, BY_NAME

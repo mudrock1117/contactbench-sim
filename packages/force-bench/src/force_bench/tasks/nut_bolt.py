@@ -935,7 +935,7 @@ def main():
     # ── QA ───────────────────────────────────────────────────────────────
     qa = rig.qa(paths)
     arr = np.array(log)   # t, turns, drop_mm, lead, F, tau_screw, tau_fric
-    t_, turns, drop, lead, F = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3], arr[:, 4]
+    t_ = arr[:, 0]
     fast = arr[(t_ > T_F0) & (t_ <= T_F1)]
     loos = arr[(t_ > T_L0) & (t_ <= T_L1)]
 

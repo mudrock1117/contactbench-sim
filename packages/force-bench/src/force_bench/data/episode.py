@@ -84,6 +84,21 @@ def validate_episode(arrays: dict, metadata: dict) -> None:
             raise ValueError("tactile must have shape [T+1,2,H,W]")
         if "tactile_valid" not in arrays or arrays["tactile_valid"].shape != (n + 1, 2):
             raise ValueError("tactile_valid must have shape [T+1,2]")
+    marker_key = "tactile_marker_displacement_px"
+    marker_valid_key = "tactile_marker_valid"
+    if (marker_key in arrays) != (marker_valid_key in arrays):
+        raise ValueError(
+            "tactile marker displacement and validity must be stored together")
+    if marker_key in arrays:
+        markers, marker_valid = arrays[marker_key], arrays[marker_valid_key]
+        if (markers.ndim != 4 or markers.shape[0] != n
+                or markers.shape[1] != 2 or markers.shape[-1] != 2):
+            raise ValueError(
+                "tactile_marker_displacement_px must have shape [T,2,M,2]")
+        if marker_valid.shape != (n, 2):
+            raise ValueError("tactile_marker_valid must have shape [T,2]")
+        if not np.all((marker_valid == 0) | (marker_valid == 1)):
+            raise ValueError("tactile_marker_valid values must be boolean-like")
     for name, value in arrays.items():
         if value.dtype.kind == "O":
             raise ValueError(f"object array {name} is forbidden")
@@ -216,6 +231,9 @@ def load_episode(path, *, verify_hash=True):
     if "rgb" in metadata:
         from .rgb import validate_rgb_episode
         validate_rgb_episode(path, metadata, arrays["timestamps"])
+    if "tactile_rgb" in metadata:
+        from .tactile_rgb import validate_tactile_rgb_episode
+        validate_tactile_rgb_episode(path, metadata, arrays["timestamps"])
     return Episode(path, metadata, arrays)
 
 

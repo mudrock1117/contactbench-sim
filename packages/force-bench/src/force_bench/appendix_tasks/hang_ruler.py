@@ -44,7 +44,6 @@ import os
 import numpy as np
 import warp as wp
 
-import newton
 
 from force_bench.assets import make_newton_mesh, set_body_mass
 from force_bench.geometry import subdiv, world_T
