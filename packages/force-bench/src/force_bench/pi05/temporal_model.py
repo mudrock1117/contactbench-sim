@@ -360,7 +360,7 @@ def inject_last_valid_token(tokens, input_mask, injection):
 
 
 def temporal_parameter_paths(params):
-    """Canonical new-parameter predicate shared by loader/tests."""
+    """Return only numeric trainable leaves in the temporal namespaces."""
     from flax import traverse_util
     flat = traverse_util.flatten_dict(params, sep="/")
     prefixes = (
@@ -368,5 +368,16 @@ def temporal_parameter_paths(params):
         "temporal_hidden_projection/",
         "history_output_projection/",
     )
+
+    def is_numeric_parameter(value):
+        if isinstance(value, nnx.VariableState):
+            value = value.value
+        return (
+            value is not None
+            and hasattr(value, "shape")
+            and hasattr(value, "dtype")
+        )
+
     return tuple(sorted(
-        key for key in flat if key.startswith(prefixes)))
+        key for key, value in flat.items()
+        if key.startswith(prefixes) and is_numeric_parameter(value)))

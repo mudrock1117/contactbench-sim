@@ -274,14 +274,27 @@ def test_scan_preserves_temporal_parameter_tree_and_parameter_gradients():
         "temporal_input_projection/kernel",
         "temporal_input_projection/bias",
         "temporal_hidden_projection/kernel",
-        "temporal_hidden_projection/bias",
         "history_output_projection/kernel",
         "history_output_projection/bias",
     }
     assert set(paths) == expected_paths
     from flax import traverse_util
+    state_flat = traverse_util.flatten_dict(
+        state.to_pure_dict(), sep="/")
     reference_flat = traverse_util.flatten_dict(reference_flat, sep="/")
     optimized_flat = traverse_util.flatten_dict(optimized_flat, sep="/")
+    structural_path = "temporal_hidden_projection/bias"
+    assert structural_path in state_flat
+    state_bias = state_flat[structural_path]
+    if isinstance(state_bias, nnx.VariableState):
+        state_bias = state_bias.value
+    assert state_bias is None
+    for gradients in (reference_flat, optimized_flat):
+        assert structural_path in gradients
+        bias_gradient = gradients[structural_path]
+        if isinstance(bias_gradient, nnx.VariableState):
+            bias_gradient = bias_gradient.value
+        assert bias_gradient is None
     metrics = {}
     for path in paths:
         reference_leaf = reference_flat[path]
