@@ -226,6 +226,26 @@ def test_scan_encoder_matches_reference_forward_and_recurrent_backward():
         rtol=5e-5, atol=5e-6)
 
 
+def _numeric_gradient_leaf(leaf, path):
+    wrapper_type = type(leaf).__name__
+    if isinstance(leaf, nnx.VariableState):
+        leaf = leaf.value
+    if leaf is None:
+        raise AssertionError(
+            f"{path}: gradient leaf is None after extracting {wrapper_type}")
+    if not isinstance(leaf, (jax.Array, np.ndarray, np.generic, int, float)):
+        raise AssertionError(
+            f"{path}: unsupported gradient leaf "
+            f"type={type(leaf)!r} wrapper_type={wrapper_type!r}")
+    array = np.asarray(leaf)
+    if array.dtype == np.dtype("O") or not np.issubdtype(
+            array.dtype, np.number):
+        raise AssertionError(
+            f"{path}: non-numeric gradient leaf "
+            f"type={type(leaf)!r}, dtype={array.dtype!r}")
+    return array
+
+
 def test_scan_preserves_temporal_parameter_tree_and_parameter_gradients():
     config = TemporalPi05Config(
         pi05=True,
@@ -266,32 +286,35 @@ def test_scan_preserves_temporal_parameter_tree_and_parameter_gradients():
     for path in paths:
         reference_leaf = reference_flat[path]
         optimized_leaf = optimized_flat[path]
-        assert isinstance(reference_leaf, nnx.VariableState), (
-            path, type(reference_leaf), repr(reference_leaf))
-        assert isinstance(optimized_leaf, nnx.VariableState), (
-            path, type(optimized_leaf), repr(optimized_leaf))
-        reference_value = jnp.asarray(reference_leaf.value)
-        optimized_value = jnp.asarray(optimized_leaf.value)
-        assert jnp.issubdtype(reference_value.dtype, jnp.number), (
-            path, reference_value.dtype)
-        assert jnp.issubdtype(optimized_value.dtype, jnp.number), (
-            path, optimized_value.dtype)
-        # Convert only the extracted numeric values, never the VariableState
-        # wrappers, to host arrays for finite/error reporting.
-        expected = np.asarray(reference_value, dtype=np.float64)
-        actual = np.asarray(optimized_value, dtype=np.float64)
-        assert expected.shape == actual.shape
-        assert np.isfinite(expected).all()
-        assert np.isfinite(actual).all()
+        reference_numeric = _numeric_gradient_leaf(
+            reference_leaf, f"reference:{path}")
+        optimized_numeric = _numeric_gradient_leaf(
+            optimized_leaf, f"optimized:{path}")
+        assert reference_numeric.shape == optimized_numeric.shape
+        assert np.isfinite(reference_numeric).all()
+        assert np.isfinite(optimized_numeric).all()
+        # Use float64 only for stable host-side error summaries; the original
+        # numeric dtypes are retained and reported above.
+        expected = reference_numeric.astype(np.float64, copy=False)
+        actual = optimized_numeric.astype(np.float64, copy=False)
         difference = np.abs(actual - expected)
+        max_abs_diff = float(difference.max())
+        denominator = max(
+            float(np.max(np.abs(expected))),
+            np.finfo(np.float64).tiny)
         metrics[path] = {
-            "reference_type": type(reference_leaf).__name__,
-            "optimized_type": type(optimized_leaf).__name__,
+            "reference_leaf_type": type(reference_leaf).__name__,
+            "optimized_leaf_type": type(optimized_leaf).__name__,
+            "reference_numeric_type": type(reference_numeric).__name__,
+            "optimized_numeric_type": type(optimized_numeric).__name__,
+            "reference_dtype": str(reference_numeric.dtype),
+            "optimized_dtype": str(optimized_numeric.dtype),
             "shape": list(expected.shape),
             "reference_norm": float(np.linalg.norm(expected)),
             "optimized_norm": float(np.linalg.norm(actual)),
-            "max_abs_diff": float(difference.max()),
+            "max_abs_diff": max_abs_diff,
             "mean_abs_diff": float(difference.mean()),
+            "max_relative_diff": float(max_abs_diff / denominator),
             "allclose": bool(np.allclose(
                 actual, expected, rtol=5e-5, atol=5e-6)),
         }
