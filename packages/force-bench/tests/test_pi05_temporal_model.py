@@ -1,3 +1,5 @@
+import json
+
 import numpy as np
 import pytest
 
@@ -248,18 +250,53 @@ def test_scan_preserves_temporal_parameter_tree_and_parameter_gradients():
     reference_flat = reference_grads.to_pure_dict()
     optimized_flat = optimized_grads.to_pure_dict()
     paths = temporal_parameter_paths(state.to_pure_dict())
-    assert paths
+    expected_paths = {
+        "temporal_input_projection/kernel",
+        "temporal_input_projection/bias",
+        "temporal_hidden_projection/kernel",
+        "history_output_projection/kernel",
+        "history_output_projection/bias",
+    }
+    assert set(paths) == expected_paths
     from flax import traverse_util
     reference_flat = traverse_util.flatten_dict(reference_flat, sep="/")
     optimized_flat = traverse_util.flatten_dict(optimized_flat, sep="/")
+    metrics = {}
     for path in paths:
-        expected = np.asarray(reference_flat[path])
-        actual = np.asarray(optimized_flat[path])
+        reference_leaf = reference_flat[path]
+        optimized_leaf = optimized_flat[path]
+        assert isinstance(reference_leaf, nnx.VariableState), (
+            path, type(reference_leaf), repr(reference_leaf))
+        assert isinstance(optimized_leaf, nnx.VariableState), (
+            path, type(optimized_leaf), repr(optimized_leaf))
+        reference_value = jnp.asarray(reference_leaf.value)
+        optimized_value = jnp.asarray(optimized_leaf.value)
+        assert jnp.issubdtype(reference_value.dtype, jnp.number), (
+            path, reference_value.dtype)
+        assert jnp.issubdtype(optimized_value.dtype, jnp.number), (
+            path, optimized_value.dtype)
+        # Convert only the extracted numeric values, never the VariableState
+        # wrappers, to host arrays for finite/error reporting.
+        expected = np.asarray(reference_value, dtype=np.float64)
+        actual = np.asarray(optimized_value, dtype=np.float64)
         assert expected.shape == actual.shape
         assert np.isfinite(expected).all()
         assert np.isfinite(actual).all()
+        difference = np.abs(actual - expected)
+        metrics[path] = {
+            "reference_type": type(reference_leaf).__name__,
+            "optimized_type": type(optimized_leaf).__name__,
+            "shape": list(expected.shape),
+            "reference_norm": float(np.linalg.norm(expected)),
+            "optimized_norm": float(np.linalg.norm(actual)),
+            "max_abs_diff": float(difference.max()),
+            "mean_abs_diff": float(difference.mean()),
+            "allclose": bool(np.allclose(
+                actual, expected, rtol=5e-5, atol=5e-6)),
+        }
         np.testing.assert_allclose(
             actual, expected, rtol=5e-5, atol=5e-6)
+    print(json.dumps(metrics, indent=2, allow_nan=False))
 
 
 def test_scan_preserves_prefix_contract_and_full_loss(monkeypatch):
