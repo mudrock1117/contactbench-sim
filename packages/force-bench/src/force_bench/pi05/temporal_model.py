@@ -146,24 +146,46 @@ class TemporalPi05(_pi0.Pi0):
             bias_init=jax.nn.initializers.zeros)
         self.temporal_hidden_dim = hidden
 
-    def encode_history(self, history):
+    def _validate_history(self, history):
         if history.ndim != 3 or history.shape[-2:] != (48, 7):
             raise ValueError(
                 f"normalized history must be [B,48,7], got {history.shape}")
+
+    def _history_step(self, hidden, input_gates):
+        hidden_gates = self.temporal_hidden_projection(hidden)
+        input_reset, input_update, input_candidate = jnp.split(
+            input_gates, 3, axis=-1)
+        hidden_reset, hidden_update, hidden_candidate = jnp.split(
+            hidden_gates, 3, axis=-1)
+        reset = jax.nn.sigmoid(input_reset + hidden_reset)
+        update = jax.nn.sigmoid(input_update + hidden_update)
+        candidate = jnp.tanh(
+            input_candidate + reset * hidden_candidate)
+        next_hidden = update * hidden + (1.0 - update) * candidate
+        return next_hidden, None
+
+    def encode_history_reference(self, history):
+        """Reference R4-A1 recurrence retained only for equivalence tests."""
+        self._validate_history(history)
         hidden = jnp.zeros(
             (history.shape[0], self.temporal_hidden_dim), dtype=history.dtype)
         for index in range(TEMPORAL_HISTORY_LENGTH):
             input_gates = self.temporal_input_projection(history[:, index])
-            hidden_gates = self.temporal_hidden_projection(hidden)
-            input_reset, input_update, input_candidate = jnp.split(
-                input_gates, 3, axis=-1)
-            hidden_reset, hidden_update, hidden_candidate = jnp.split(
-                hidden_gates, 3, axis=-1)
-            reset = jax.nn.sigmoid(input_reset + hidden_reset)
-            update = jax.nn.sigmoid(input_update + hidden_update)
-            candidate = jnp.tanh(
-                input_candidate + reset * hidden_candidate)
-            hidden = update * hidden + (1.0 - update) * candidate
+            hidden, _ = self._history_step(hidden, input_gates)
+        return hidden
+
+    def encode_history(self, history):
+        """Vectorize input projection and scan the unchanged GRU recurrence."""
+        self._validate_history(history)
+        hidden = jnp.zeros(
+            (history.shape[0], self.temporal_hidden_dim), dtype=history.dtype)
+        # The input projection is independent of recurrent state. Computing it
+        # once avoids 48 separately traced projection calls while preserving
+        # the original parameter tree and gate equations.
+        input_gates = self.temporal_input_projection(history)
+        time_major_gates = jnp.swapaxes(input_gates, 0, 1)
+        hidden, _ = jax.lax.scan(
+            self._history_step, hidden, time_major_gates)
         return hidden
 
     def embed_prefix(self, obs: TemporalObservation):

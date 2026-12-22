@@ -2,6 +2,7 @@ import numpy as np
 import pytest
 
 pytest.importorskip("jax")
+import flax.nnx as nnx
 import jax
 import jax.numpy as jnp
 
@@ -12,6 +13,7 @@ from force_bench.pi05.temporal_model import (
     TemporalPi05Config,
     install_temporal_data_loader_transport,
     inject_last_valid_token,
+    temporal_parameter_paths,
 )
 from force_bench.pi05.temporal_weight_loader import R4A1WarmStartWeightLoader
 
@@ -180,3 +182,123 @@ def test_strict_a3_loader_rejects_non_r4_missing_and_shape_mismatch(monkeypatch)
                     "bias": np.zeros((2,), np.float32)}})
     with pytest.raises(ValueError, match="shape mismatch"):
         R4A1WarmStartWeightLoader("unused").load(reference)
+
+
+def _temporal_objective(model, history, *, reference):
+    encoder = (
+        model.encode_history_reference if reference
+        else model.encode_history)
+    hidden = encoder(history)
+    projected = model.history_output_projection(hidden)
+    # The hidden term exercises recurrent parameter gradients even though the
+    # formal output projection is intentionally zero-initialized.
+    return jnp.sum(hidden * hidden) + jnp.sum(projected)
+
+
+def test_scan_encoder_matches_reference_forward_and_recurrent_backward():
+    config = TemporalPi05Config(
+        pi05=True,
+        action_dim=32,
+        action_horizon=32,
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+    )
+    model = config.create(jax.random.key(11))
+    history = jax.random.normal(jax.random.key(12), (3, 48, 7))
+    reference = model.encode_history_reference(history)
+    optimized = model.encode_history(history)
+    np.testing.assert_allclose(
+        np.asarray(optimized), np.asarray(reference),
+        rtol=2e-5, atol=2e-6)
+
+    reference_grad = jax.grad(
+        lambda value: _temporal_objective(
+            model, value, reference=True))(history)
+    optimized_grad = jax.grad(
+        lambda value: _temporal_objective(
+            model, value, reference=False))(history)
+    assert np.isfinite(np.asarray(reference_grad)).all()
+    assert np.isfinite(np.asarray(optimized_grad)).all()
+    np.testing.assert_allclose(
+        np.asarray(optimized_grad), np.asarray(reference_grad),
+        rtol=5e-5, atol=5e-6)
+
+
+def test_scan_preserves_temporal_parameter_tree_and_parameter_gradients():
+    config = TemporalPi05Config(
+        pi05=True,
+        action_dim=32,
+        action_horizon=32,
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+    )
+    model = config.create(jax.random.key(21))
+    history = jax.random.normal(jax.random.key(22), (2, 48, 7))
+    graphdef, state = nnx.split(model)
+
+    def objective(model_state, reference):
+        instance = nnx.merge(graphdef, model_state)
+        return _temporal_objective(
+            instance, history, reference=reference)
+
+    reference_grads = jax.grad(
+        lambda value: objective(value, True))(state)
+    optimized_grads = jax.grad(
+        lambda value: objective(value, False))(state)
+    reference_flat = reference_grads.to_pure_dict()
+    optimized_flat = optimized_grads.to_pure_dict()
+    paths = temporal_parameter_paths(state.to_pure_dict())
+    assert paths
+    from flax import traverse_util
+    reference_flat = traverse_util.flatten_dict(reference_flat, sep="/")
+    optimized_flat = traverse_util.flatten_dict(optimized_flat, sep="/")
+    for path in paths:
+        expected = np.asarray(reference_flat[path])
+        actual = np.asarray(optimized_flat[path])
+        assert expected.shape == actual.shape
+        assert np.isfinite(expected).all()
+        assert np.isfinite(actual).all()
+        np.testing.assert_allclose(
+            actual, expected, rtol=5e-5, atol=5e-6)
+
+
+def test_scan_preserves_prefix_contract_and_full_loss(monkeypatch):
+    config = TemporalPi05Config(
+        pi05=True,
+        action_dim=32,
+        action_horizon=32,
+        paligemma_variant="dummy",
+        action_expert_variant="dummy",
+    )
+    model = config.create(jax.random.key(31))
+    observation_spec, action_spec = config.inputs_spec(batch_size=1)
+    observation = jax.tree.map(
+        lambda spec: jnp.ones(spec.shape, spec.dtype),
+        observation_spec)
+    actions = jnp.zeros(action_spec.shape, action_spec.dtype)
+    rng = jax.random.key(32)
+
+    optimized_prefix = model.embed_prefix(observation)
+    optimized_loss = model.compute_loss(
+        rng, observation, actions, train=False)
+    monkeypatch.setattr(
+        type(model), "encode_history",
+        type(model).encode_history_reference)
+    reference_prefix = model.embed_prefix(observation)
+    reference_loss = model.compute_loss(
+        rng, observation, actions, train=False)
+
+    assert optimized_prefix[0].shape == reference_prefix[0].shape
+    np.testing.assert_array_equal(
+        np.asarray(optimized_prefix[1]),
+        np.asarray(reference_prefix[1]))
+    np.testing.assert_array_equal(
+        np.asarray(optimized_prefix[2]),
+        np.asarray(reference_prefix[2]))
+    np.testing.assert_allclose(
+        np.asarray(optimized_prefix[0]),
+        np.asarray(reference_prefix[0]),
+        rtol=2e-5, atol=2e-6)
+    np.testing.assert_allclose(
+        np.asarray(optimized_loss), np.asarray(reference_loss),
+        rtol=5e-5, atol=5e-6)
