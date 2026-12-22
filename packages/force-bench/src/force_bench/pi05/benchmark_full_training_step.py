@@ -13,6 +13,7 @@ import functools
 import importlib.util
 import json
 from pathlib import Path
+import sys
 import time
 
 from .official import activate_openpi
@@ -35,6 +36,8 @@ from .temporal_model import TemporalPi05, inject_last_valid_token
 
 
 _VARIANTS = ("a3", "r4_stop_gradient", "r4_normal")
+_PROFILE_STAGE = "module_import"
+_PROFILE_VARIANT = "unknown"
 
 
 def _numeric_value(value):
@@ -155,6 +158,34 @@ def _load_upstream_train_module():
     return module
 
 
+def _lower_and_compile(ptrain_step, train_rng, state, batch, mesh):
+    """Lower exactly where production first traces ptrain_step: inside the mesh."""
+    with sharding.set_mesh(mesh):
+        started = time.perf_counter()
+        lowered = ptrain_step.lower(train_rng, state, batch)
+        lower_s = time.perf_counter() - started
+        hlo_text_bytes = len(lowered.as_text().encode("utf-8"))
+        started = time.perf_counter()
+        compiled = lowered.compile()
+        compile_s = time.perf_counter() - started
+    return lowered, compiled, lower_s, compile_s, hlo_text_bytes
+
+
+def _concise_failure(exc):
+    # Typeguard/JAX can include the entire TrainState repr in an exception.
+    # Preserve the exception class and message while bounding terminal output.
+    message = " ".join(str(exc).split())
+    if len(message) > 1200:
+        message = message[:1200] + "...<truncated>"
+    return {
+        "event": "full_step_profile_failed",
+        "variant": _PROFILE_VARIANT,
+        "stage": _PROFILE_STAGE,
+        "exception_type": type(exc).__name__,
+        "exception_message": message,
+    }
+
+
 def _make_parser():
     parser = argparse.ArgumentParser(
         description="Profile one isolated A3/R4 full training-step variant")
@@ -172,11 +203,15 @@ def _make_parser():
 
 
 def main(argv=None):
+    global _PROFILE_STAGE, _PROFILE_VARIANT
+    _PROFILE_STAGE = "argument_parse"
     args = _make_parser().parse_args(argv)
+    _PROFILE_VARIANT = args.variant
     if args.batch_size <= 0 or args.warmup_steps < 1 or args.measure_steps < 1:
         raise ValueError("batch-size/measure-steps must be positive; warmup-steps >= 1")
 
     temporal = args.variant != "a3"
+    _PROFILE_STAGE = "config"
     with _diagnostic_stop_gradient(args.variant):
         config = install_dataset_factory(make_config(
             "paper_lora",
@@ -198,6 +233,7 @@ def main(argv=None):
             temporal_history=temporal,
         ))
 
+        _PROFILE_STAGE = "init"
         upstream = _load_upstream_train_module()
         rng = jax.random.key(args.seed)
         train_rng, init_rng = jax.random.split(rng)
@@ -229,13 +265,11 @@ def main(argv=None):
             donate_argnums=(1,),
         )
 
-        compile_started = time.perf_counter()
-        lowered = ptrain_step.lower(train_rng, state, first_batch)
-        lowered_s = time.perf_counter() - compile_started
-        hlo_text_bytes = len(lowered.as_text().encode("utf-8"))
-        compile_started = time.perf_counter()
-        compiled = lowered.compile()
-        compile_s = time.perf_counter() - compile_started
+        _PROFILE_STAGE = "lower"
+        lowered, compiled, lowered_s, compile_s, hlo_text_bytes = (
+            _lower_and_compile(
+                ptrain_step, train_rng, state, first_batch, mesh))
+        _PROFILE_STAGE = "compile_analysis"
         memory_analysis = _jsonable(compiled.memory_analysis())
         try:
             cost_analysis = _jsonable(compiled.cost_analysis())
@@ -247,6 +281,8 @@ def main(argv=None):
         full_times = []
         batch = first_batch
         for index in range(args.warmup_steps + args.measure_steps):
+            _PROFILE_STAGE = (
+                "warmup" if index < args.warmup_steps else "measure")
             full_started = time.perf_counter()
             step_started = time.perf_counter()
             with sharding.set_mesh(mesh):
@@ -307,4 +343,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except Exception as exc:
+        print(json.dumps(_concise_failure(exc), allow_nan=False), file=sys.stderr)
+        raise SystemExit(1) from None
