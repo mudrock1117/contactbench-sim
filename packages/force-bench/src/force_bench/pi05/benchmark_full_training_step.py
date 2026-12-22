@@ -158,25 +158,65 @@ def _load_upstream_train_module():
     return module
 
 
-def _lower_and_compile(ptrain_step, train_rng, state, batch, mesh):
-    """Lower exactly where production first traces ptrain_step: inside the mesh."""
+def _compressed_exception(exc, limit=1200):
+    message = " ".join(str(exc).split())
+    if len(message) > limit:
+        message = message[:limit] + "...<truncated>"
+    return {"type": type(exc).__name__, "message": message}
+
+
+def _optional_compile_analysis(ptrain_step, train_rng, state, batch, mesh):
+    """Best-effort HLO analysis; production itself never explicitly lowers."""
+    try:
+        with sharding.set_mesh(mesh):
+            started = time.perf_counter()
+            lowered = ptrain_step.lower(train_rng, state, batch)
+            lower_s = time.perf_counter() - started
+            hlo_text_bytes = len(lowered.as_text().encode("utf-8"))
+            started = time.perf_counter()
+            compiled = lowered.compile()
+            compile_s = time.perf_counter() - started
+        try:
+            cost_analysis = _jsonable(compiled.cost_analysis())
+        except Exception as exc:
+            cost_analysis = {
+                "unavailable": True,
+                "error": _compressed_exception(exc),
+            }
+        return {
+            "available": True,
+            "lower_s": float(lower_s),
+            "compile_s": float(compile_s),
+            "hlo_text_bytes": int(hlo_text_bytes),
+            "memory_analysis": _jsonable(compiled.memory_analysis()),
+            "cost_analysis": cost_analysis,
+            "error": None,
+        }
+    except Exception as exc:
+        return {
+            "available": False,
+            "lower_s": None,
+            "compile_s": None,
+            "hlo_text_bytes": None,
+            "memory_analysis": None,
+            "cost_analysis": None,
+            "error": _compressed_exception(exc),
+        }
+
+
+def _production_step(ptrain_step, train_rng, state, batch, mesh):
+    """Execute exactly like upstream train.py; failures are intentionally fatal."""
     with sharding.set_mesh(mesh):
-        started = time.perf_counter()
-        lowered = ptrain_step.lower(train_rng, state, batch)
-        lower_s = time.perf_counter() - started
-        hlo_text_bytes = len(lowered.as_text().encode("utf-8"))
-        started = time.perf_counter()
-        compiled = lowered.compile()
-        compile_s = time.perf_counter() - started
-    return lowered, compiled, lower_s, compile_s, hlo_text_bytes
+        new_state, info = ptrain_step(train_rng, state, batch)
+    jax.block_until_ready((new_state, info))
+    return new_state, info
 
 
 def _concise_failure(exc):
     # Typeguard/JAX can include the entire TrainState repr in an exception.
     # Preserve the exception class and message while bounding terminal output.
-    message = " ".join(str(exc).split())
-    if len(message) > 1200:
-        message = message[:1200] + "...<truncated>"
+    compressed = _compressed_exception(exc)
+    message = compressed["message"]
     return {
         "event": "full_step_profile_failed",
         "variant": _PROFILE_VARIANT,
@@ -265,16 +305,9 @@ def main(argv=None):
             donate_argnums=(1,),
         )
 
-        _PROFILE_STAGE = "lower"
-        lowered, compiled, lowered_s, compile_s, hlo_text_bytes = (
-            _lower_and_compile(
-                ptrain_step, train_rng, state, first_batch, mesh))
-        _PROFILE_STAGE = "compile_analysis"
-        memory_analysis = _jsonable(compiled.memory_analysis())
-        try:
-            cost_analysis = _jsonable(compiled.cost_analysis())
-        except Exception as exc:  # diagnostic API differs across JAX releases
-            cost_analysis = {"unavailable": f"{type(exc).__name__}: {exc}"}
+        _PROFILE_STAGE = "optional_compile_analysis"
+        compile_analysis = _optional_compile_analysis(
+            ptrain_step, train_rng, state, first_batch, mesh)
 
         step_times = []
         data_times = []
@@ -285,9 +318,8 @@ def main(argv=None):
                 "warmup" if index < args.warmup_steps else "measure")
             full_started = time.perf_counter()
             step_started = time.perf_counter()
-            with sharding.set_mesh(mesh):
-                state, info = ptrain_step(train_rng, state, batch)
-            jax.block_until_ready((state, info))
+            state, info = _production_step(
+                ptrain_step, train_rng, state, batch, mesh)
             step_s = time.perf_counter() - step_started
             data_started = time.perf_counter()
             batch = next(iterator)
@@ -321,13 +353,7 @@ def main(argv=None):
                 "bytes": trainable_inventory["bytes"],
                 "paths": trainable_inventory["paths"],
             },
-            "compile": {
-                "lower_s": float(lowered_s),
-                "compile_s": float(compile_s),
-                "hlo_text_bytes": int(hlo_text_bytes),
-                "memory_analysis": memory_analysis,
-                "cost_analysis": cost_analysis,
-            },
+            "compile": compile_analysis,
             "timing": {
                 "device_train_step": _timing_summary(step_times),
                 "next_batch": _timing_summary(data_times),

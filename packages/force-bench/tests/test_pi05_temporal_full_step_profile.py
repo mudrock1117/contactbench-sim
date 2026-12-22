@@ -13,7 +13,8 @@ from openpi.models import pi0_config
 from openpi.training import sharding, utils as training_utils
 from force_bench.pi05.benchmark_full_training_step import (
     _diagnostic_stop_gradient,
-    _lower_and_compile,
+    _optional_compile_analysis,
+    _production_step,
     _make_parser,
     _state_inventory,
 )
@@ -82,7 +83,7 @@ def test_temporal_wrapper_preserves_upstream_lora_freeze_filter():
     assert repr(temporal.get_freeze_filter()) == repr(base.get_freeze_filter())
 
 
-def test_production_train_state_signature_can_trace_and_lower_with_static_fields():
+def test_production_train_state_signature_executes_with_static_fields():
     class TinyModel(nnx.Module):
         def __init__(self, rngs):
             self.projection = nnx.Linear(2, 2, rngs=rngs)
@@ -107,10 +108,43 @@ def test_production_train_state_signature_can_trace_and_lower_with_static_fields
 
     pstep = jax.jit(step)
     mesh = sharding.make_mesh(1)
-    _, compiled, _, _, hlo_bytes = _lower_and_compile(
+    new_state, result = _production_step(
         pstep, jax.random.key(0), state, jnp.asarray(2), mesh)
-    assert compiled is not None
-    assert hlo_bytes > 0
+    assert int(new_state.step) == 1
+    assert int(result) == 3
+
+
+def test_optional_lower_failure_is_recorded_and_does_not_replace_timing_path():
+    class LowerFails:
+        def lower(self, *args):
+            del args
+            raise TypeError("synthetic ArgInfo type-check failure")
+
+    mesh = sharding.make_mesh(1)
+    analysis = _optional_compile_analysis(
+        LowerFails(), None, None, None, mesh)
+    assert analysis["available"] is False
+    assert analysis["error"]["type"] == "TypeError"
+    assert "ArgInfo" in analysis["error"]["message"]
+
+    # A separate production-equivalent call remains executable; the optional
+    # analysis result is data, not a control-flow gate.
+    pstep = jax.jit(lambda rng, state, batch: (state + 1, batch + rng))
+    state, info = _production_step(
+        pstep, jnp.asarray(1), jnp.asarray(2), jnp.asarray(3), mesh)
+    assert int(state) == 3
+    assert int(info) == 4
+
+
+def test_production_step_failure_remains_fatal():
+    class StepFails:
+        def __call__(self, *args):
+            del args
+            raise RuntimeError("warmup failure")
+
+    with pytest.raises(RuntimeError, match="warmup failure"):
+        _production_step(
+            StepFails(), None, None, None, sharding.make_mesh(1))
 
 
 def test_parameter_inventory_uses_production_trainable_filter():
