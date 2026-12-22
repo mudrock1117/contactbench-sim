@@ -254,6 +254,7 @@ def test_scan_preserves_temporal_parameter_tree_and_parameter_gradients():
         "temporal_input_projection/kernel",
         "temporal_input_projection/bias",
         "temporal_hidden_projection/kernel",
+        "temporal_hidden_projection/bias",
         "history_output_projection/kernel",
         "history_output_projection/bias",
     }
