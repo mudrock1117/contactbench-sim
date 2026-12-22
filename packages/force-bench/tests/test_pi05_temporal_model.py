@@ -155,6 +155,10 @@ def test_strict_a3_loader_allows_only_named_temporal_parameters(monkeypatch):
     reference = {
         "old": {"kernel": np.zeros((2, 2), np.float32)},
         "temporal_input_projection": {"kernel": np.ones((7, 192), np.float32)},
+        "temporal_hidden_projection": {
+            "kernel": np.ones((64, 192), np.float32),
+            "bias": None,
+        },
         "history_output_projection": {"kernel": np.zeros((64, 8), np.float32)},
     }
     monkeypatch.setattr(
@@ -184,6 +188,81 @@ def test_strict_a3_loader_rejects_non_r4_missing_and_shape_mismatch(monkeypatch)
                     "bias": np.zeros((2,), np.float32)}})
     with pytest.raises(ValueError, match="shape mismatch"):
         R4A1WarmStartWeightLoader("unused").load(reference)
+
+
+def test_strict_r4_loader_preserves_none_structural_slot(monkeypatch):
+    reference = {
+        "old": {"kernel": np.zeros((2, 2), np.float32)},
+        "temporal_hidden_projection": {
+            "kernel": np.zeros((64, 192), np.float32),
+            "bias": None,
+        },
+    }
+    loaded = {
+        "old": {"kernel": np.ones((2, 2), np.float32)},
+        "temporal_hidden_projection": {
+            "kernel": np.ones((64, 192), np.float32),
+            "bias": None,
+        },
+    }
+    monkeypatch.setattr(
+        "force_bench.pi05.temporal_weight_loader._model.restore_params",
+        lambda *args, **kwargs: loaded)
+    result = R4A1WarmStartWeightLoader("unused").load(reference)
+    assert result["temporal_hidden_projection"]["bias"] is None
+    np.testing.assert_array_equal(
+        result["temporal_hidden_projection"]["kernel"], 1)
+
+
+@pytest.mark.parametrize(
+    ("reference_bias", "loaded_bias"),
+    [
+        (None, np.zeros((192,), np.float32)),
+        (np.zeros((192,), np.float32), None),
+    ],
+)
+def test_strict_r4_loader_rejects_none_numeric_structure_mismatch(
+        monkeypatch, reference_bias, loaded_bias):
+    reference = {
+        "old": {"kernel": np.zeros((2, 2), np.float32)},
+        "temporal_hidden_projection": {
+            "kernel": np.zeros((64, 192), np.float32),
+            "bias": reference_bias,
+        },
+    }
+    loaded = {
+        "old": {"kernel": np.ones((2, 2), np.float32)},
+        "temporal_hidden_projection": {
+            "kernel": np.ones((64, 192), np.float32),
+            "bias": loaded_bias,
+        },
+    }
+    monkeypatch.setattr(
+        "force_bench.pi05.temporal_weight_loader._model.restore_params",
+        lambda *args, **kwargs: loaded)
+    with pytest.raises(ValueError, match="structure mismatch"):
+        R4A1WarmStartWeightLoader("unused").load(reference)
+
+
+def test_strict_r4_loader_numeric_leaf_same_shape_passes(monkeypatch):
+    reference = {
+        "old": {"kernel": np.zeros((2, 2), np.float32)},
+        "temporal_input_projection": {
+            "kernel": np.zeros((7, 192), np.float32),
+        },
+    }
+    loaded = {
+        "old": {"kernel": np.ones((2, 2), np.float32)},
+        "temporal_input_projection": {
+            "kernel": np.ones((7, 192), np.float32),
+        },
+    }
+    monkeypatch.setattr(
+        "force_bench.pi05.temporal_weight_loader._model.restore_params",
+        lambda *args, **kwargs: loaded)
+    result = R4A1WarmStartWeightLoader("unused").load(reference)
+    np.testing.assert_array_equal(
+        result["temporal_input_projection"]["kernel"], 1)
 
 
 def _temporal_objective(model, history, *, reference):
