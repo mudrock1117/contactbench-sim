@@ -32,17 +32,14 @@ import numpy as np
 import warp as wp
 
 import newton
-from newton.geometry import HydroelasticSDF
-
 from force_bench.rig import Rig
 from hydrogel.sensor import (
     GelSightConfig,
     HydroelasticGelSight,
     attach_gelsight_pad,
-    make_gel_shape_config,
 )
 from hydrogel.sensor import (  # re-exported for the tasks
-    hydroelastic_object_cfg,
+    hydroelastic_object_cfg as hydroelastic_object_cfg,
     winning_hydroelastic_config,
 )
 
@@ -273,8 +270,6 @@ class GelSightRig(Rig):
         face GEL_PROUD_OF_CASE beyond the case rim; the case is the gel's
         rigid backing (bottoming happens on the case, not the URDF tip)."""
 
-        from force_bench.assets import set_body_mass
-
         b = self.builder
         pad = "gel_left" if "left" in name else "gel_right"
         t = cfg.gel_thickness_m
@@ -310,7 +305,13 @@ class GelSightRig(Rig):
         # gel: physics slab 2t thick, sensing face at
         # y = -(CASE_PROUD + GEL_PROUD_OF_CASE); slab centre t behind it
         face_y = -(CASE_PROUD + GEL_PROUD_OF_CASE)
-        xf = wp.transform(wp.vec3(0.0, face_y + t, case_z), q_gel)
+        # Optional experimental cartridge offset toward the fingertip.
+        # Housing and backing remain in their original positions.
+        gel_tip_shift = float(os.environ.get("GS_CASE_GEL_TIP_SHIFT_MM", "0")) * 1e-3
+        if not np.isfinite(gel_tip_shift) or not 0.0 <= gel_tip_shift <= 0.0025:
+            raise ValueError("GS_CASE_GEL_TIP_SHIFT_MM must be within [0, 2.5]")
+        xf = wp.transform(wp.vec3(0.0, face_y + t, case_z + gel_tip_shift), q_gel)
+        print(f"[gelsight] cartridge tip shift {gel_tip_shift*1e3:.3f} mm", flush=True)
         self.gel_shapes[pad] = attach_gelsight_pad(
             b, body, cfg, xform=xf, label=pad,
             physics_thickness_m=2.0 * t, as_mesh=as_mesh,

@@ -42,7 +42,7 @@ import newton
 
 from force_bench.teleop.alarms import AlarmCfg, AlarmMonitor
 from force_bench.teleop.guard import GuardCfg, TeleopGuard
-from force_bench.teleop.inputs import AXES, Edge, InputState
+from force_bench.teleop.inputs import Edge, InputState
 
 FR3_QD_MAX = np.array([2.175, 2.175, 2.175, 2.175, 2.610, 2.610, 2.610])
 

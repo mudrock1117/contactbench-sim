@@ -19,12 +19,10 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 
 import numpy as np
 import warp as wp
 
-import newton
 
 from force_bench.finray import geometry as G
 from force_bench.finray.model import (FinRayParams, add_adapter_and_base, add_prb_finger,
@@ -110,7 +108,7 @@ def contact_metrics(rig, fin, bq, zc, yc):
         a = p0 + off
         bb = p0 + R @ p1_f + off
         segs.append((a[1:], bb[1:]))
-    touch, ang, length = [], [], 0.0
+    ang, length = [], 0.0
     for a, b in segs:
         ts = np.linspace(0.0, 1.0, 9)
         pts = a[None] + ts[:, None] * (b - a)[None]

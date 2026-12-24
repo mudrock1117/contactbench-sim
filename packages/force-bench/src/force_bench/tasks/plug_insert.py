@@ -137,7 +137,8 @@ def main():
 
     shell_tm = load_tm("charging_block_outlet", "shell_1_body1")
     plug_tm = load_tm("charging_block_outlet", "charging_block_3_1_body1")
-    spring_tm = load_tm("charging_block_outlet", "spring_8mm_1_body1")
+    # Keep this eager load: it validates that the complete outlet asset is present.
+    load_tm("charging_block_outlet", "spring_8mm_1_body1")
 
     slots = find_slots(shell_tm)
     pr = find_prongs(plug_tm)

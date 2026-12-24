@@ -149,8 +149,6 @@ import numpy as np
 import trimesh
 import warp as wp
 
-import newton
-
 from force_bench.rig import make_solver, Rig, JD
 from force_bench.assets import load_tm, make_newton_mesh, set_body_mass
 

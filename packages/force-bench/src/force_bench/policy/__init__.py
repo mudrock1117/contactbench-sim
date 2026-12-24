@@ -1,9 +1,30 @@
-"""Model-agnostic closed-loop policy interfaces for ContactBench."""
+"""Model-agnostic policy interfaces with lazy imports."""
 
-from .env import ClosedLoopPolicyEnv, PolicyEnvConfig
-from .evaluation import CardRetrievalPolicyEvaluator
-from .evaluation import AllenKeyPolicyEvaluator, allen_key_state_evaluation
+from importlib import import_module
 
-__all__ = ["ClosedLoopPolicyEnv", "PolicyEnvConfig", "AllenKeyPolicyEvaluator",
-           "CardRetrievalPolicyEvaluator",
-           "allen_key_state_evaluation"]
+_ENV_EXPORTS = {
+    "ClosedLoopPolicyEnv",
+    "PolicyEnvConfig",
+}
+
+_EVALUATION_EXPORTS = {
+    "AllenKeyPolicyEvaluator",
+    "CardRetrievalPolicyEvaluator",
+    "allen_key_state_evaluation",
+}
+
+__all__ = sorted(_ENV_EXPORTS | _EVALUATION_EXPORTS)
+
+
+def __getattr__(name):
+    if name in _ENV_EXPORTS:
+        module = import_module(".env", __name__)
+        return getattr(module, name)
+
+    if name in _EVALUATION_EXPORTS:
+        module = import_module(".evaluation", __name__)
+        return getattr(module, name)
+
+    raise AttributeError(
+        f"module {__name__!r} has no attribute {name!r}"
+    )

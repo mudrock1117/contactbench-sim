@@ -198,6 +198,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 
 import numpy as np
 import trimesh
@@ -294,7 +295,7 @@ GRIP_TRIM_STEP = 0.005 * MM    # outside it (m per frame) ...
 GRIP_TRIM_MAX = 1.0 * MM       # ... within +-1 mm of F_CLOSE_DOF
 GS_PICK_GRIP_BAND = (0.8, 2.5) # soft-gel pick/hold/lift; later phases use GRIP_BAND
 GS_HOLD_STABLE_S = 0.20
-GS_HOLD_MAX_S = 1.50
+GS_HOLD_MAX_S = _env("AK_GS_HOLD_MAX_S", 3.0)
 GS_LIFT_LOST_FORCE_N = 0.5
 GS_LIFT_GRIP_BAND = (
     _env("AK_GS_LIFT_FORCE_MIN_N", 1.2),
@@ -303,6 +304,9 @@ GS_LIFT_GRIP_BAND = (
 GS_LIFT_PRELOAD_S = _env("AK_GS_LIFT_PRELOAD_S", 0.15)
 GS_GRIP_TRIM_STEP = _env("AK_GS_TRIM_STEP_MM", 0.02) * MM
 GS_GRIP_TRIM_MAX = _env("AK_GS_TRIM_MAX_MM", 1.5) * MM
+GS_FREE_GRIP_BAND = (3.0, 4.5)
+GS_WORK_GRIP_BAND = (5.0, 6.5)
+GS_MIN_FACE_GAP = 1.0 * MM
 IMPRATIO = 10.0                # small-part pinch (plug_in_usb / hang_* lesson)
 # pad fingertip collision box in the finger frame (FR3 URDF shape 47 / 53)
 PAD_BOX_C = np.array([0.0, 7.58, 45.25]) * MM
@@ -377,6 +381,7 @@ if GS.GS_ON:
     # The soft pads need a lower acceleration than the rigid fingertips. The
     # 80 mm move is unchanged; only its duration is GelSight-specific.
     T["lift"] = _env("AK_GS_LIFT_S", 1.8)
+    T["tilt"] = _env("AK_GS_TILT_S", 5.0)
 T_STILL_SETTLE = 0.4           # the arm tracker finishes the retreat in here
 PLACE_ABOVE = 0.025            # carry back to this far above the place pose
 T_INSERT_MAX = 3.0
@@ -687,7 +692,15 @@ def build_scene(rig, mode: str) -> dict:
     tip = subdiv(crop_box(key_raw, (KEY_TIP_CROP_X, None, None), (None, None, None)), 0.0006)
     bend = subdiv(crop_box(key_raw, (None, None, None), (KEY_BOX_X0, None, None)), 0.0012)
     T_K0 = key_flat_pose(KEY_YAW0, KEY_PINCH_XY)
-    T_B0 = T_K0 @ Tm(np.eye(3), c_K)
+    in_hand = os.environ.get("AK_START_IN_HAND", "0") == "1"
+    G_start = G_NOM.copy()
+    T_initial = T_K0.copy()
+    if in_hand:
+        G_start[1, 3] -= 6.0 * MM
+        q_init = q_unengaged() if mode == "tighten" else np.radians(LOOSEN_Q0_DEG)
+        psi_init = np.radians(congruent_psi(q_init, np.degrees(PSI_START[mode])))
+        T_initial = key_drive_pose(psi_init, Z0 + HEAD_TOP_Z - LEAD * q_init + HOVER_DZ + 20 * MM)
+    T_B0 = T_initial @ Tm(np.eye(3), c_K)
     key_body = b.add_body(xform=wp.transform(wp.vec3(*T_B0[:3, 3]),
                                              wp.quat(*HP.quat_of_R(T_B0[:3, :3]).tolist())),
                           label="allen_key")
@@ -719,7 +732,8 @@ def build_scene(rig, mode: str) -> dict:
     HP.filter_arm_links(rig, "allen_key")
     HP.filter_statics_and_ground(rig)
 
-    return {"T_sw": T_sw, "c_K": c_K, "T_K0": T_K0, "key_raw": key_raw, "tip": tip,
+    return {"in_hand": in_hand, "G_start": G_start, "T_initial": T_initial,
+            "T_sw": T_sw, "c_K": c_K, "T_K0": T_K0, "key_raw": key_raw, "tip": tip,
             "head_w": head_w, "scr_c": scr_c, "j_scr": j_scr, "j_z": j_z,
             "box_c": box_c, "box_h": box_h}
 
@@ -731,6 +745,54 @@ def _R_of_q(q):
                      [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
                      [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
 
+
+def _R_of_q_batch(q):
+    """Vectorized counterpart of _R_of_q for xyzw quaternions."""
+    q = np.asarray(q, dtype=float)
+    x, y, z, w = np.moveaxis(q, -1, 0)
+    R = np.empty(q.shape[:-1] + (3, 3), dtype=float)
+    R[..., 0, 0] = 1 - 2 * (y*y + z*z)
+    R[..., 0, 1] = 2 * (x*y - z*w)
+    R[..., 0, 2] = 2 * (x*z + y*w)
+    R[..., 1, 0] = 2 * (x*y + z*w)
+    R[..., 1, 1] = 1 - 2 * (x*x + z*z)
+    R[..., 1, 2] = 2 * (y*z - x*w)
+    R[..., 2, 0] = 2 * (x*z - y*w)
+    R[..., 2, 1] = 2 * (y*z + x*w)
+    R[..., 2, 2] = 1 - 2 * (x*x + y*y)
+    return R
+
+
+def sat_overlap_batch(Ra, ca, ha, Rb, cb, hb):
+    """Vectorized SAT with the scalar function's axis order and early exit."""
+    Ra, ca, Rb, cb = map(np.asarray, (Ra, ca, Rb, cb))
+    ha, hb = np.asarray(ha), np.asarray(hb)
+    axes = [Ra[..., :, i] for i in range(3)]
+    axes.extend(Rb[..., :, i] for i in range(3))
+    valid = [np.ones(len(Ra), dtype=bool) for _ in range(6)]
+    for i in range(3):
+        for j in range(3):
+            cross = np.cross(Ra[..., :, i], Rb[..., :, j])
+            norm = np.linalg.norm(cross, axis=-1)
+            ok = norm > 1e-6
+            axis = np.zeros_like(cross)
+            axis[ok] = cross[ok] / norm[ok, None]
+            axes.append(axis)
+            valid.append(ok)
+    L = np.stack(axes, axis=1)
+    valid = np.stack(valid, axis=1)
+    d = cb - ca
+    ra = np.einsum("fki,fij->fkj", L, Ra)
+    rb = np.einsum("fki,fij->fkj", L, Rb)
+    overlap = (np.einsum("fki,i->fk", np.abs(ra), ha)
+               + np.einsum("fki,i->fk", np.abs(rb), hb)
+               - np.abs(np.einsum("fki,fi->fk", L, d)))
+    overlap[~valid] = np.inf
+    separated = overlap < 0.0
+    first = np.argmax(separated, axis=1)
+    any_separated = separated.any(axis=1)
+    return np.where(any_separated, overlap[np.arange(len(overlap)), first],
+                    overlap.min(axis=1))
 
 def sat_overlap(Ra, ca, ha, Rb, cb, hb) -> float:
     """Penetration depth of two oriented boxes (separating-axis test over the
@@ -752,9 +814,9 @@ def sat_overlap(Ra, ca, ha, Rb, cb, hb) -> float:
     return best
 
 
-def pad_key_overlap(states_npz, box_c, box_h):
-    """Per-frame SAT overlap (m) of each fingertip pad box with the key's leg
-    box: the pad<->key penetration the pinch realises."""
+
+def pad_key_overlap_reference(states_npz, box_c, box_h):
+    """Historical per-frame implementation retained for benchmark parity."""
     d = np.load(states_npz, allow_pickle=True)
     lab = [str(x) for x in d["body_labels"]]
     bq = d["body_q"]
@@ -766,8 +828,45 @@ def pad_key_overlap(states_npz, box_c, box_h):
         ck = bq[f, ik, :3] + Rk @ box_c
         for s, fi in enumerate(fl):
             Rf = _R_of_q(bq[f, fi, 3:])
-            out[f, s] = sat_overlap(Rf, bq[f, fi, :3] + Rf @ PAD_BOX_C, PAD_BOX_H, Rk, ck, box_h)
+            out[f, s] = sat_overlap(
+                Rf, bq[f, fi, :3] + Rf @ PAD_BOX_C, PAD_BOX_H,
+                Rk, ck, box_h)
     return np.asarray(d["t"], float), out
+
+
+def pad_key_overlap(states_npz, box_c, box_h, *, states=None):
+    """Vectorized all-frame fingertip-pad versus key-leg SAT.
+
+    states may be (t, body_labels, body_q) from an existing RolloutQA
+    to avoid reopening and decompressing rollout_states.npz.
+    """
+    if states is None:
+        with np.load(states_npz, allow_pickle=True) as d:
+            t = np.asarray(d["t"], float)
+            labels = [str(x) for x in d["body_labels"]]
+            bq = np.asarray(d["body_q"])
+    else:
+        t, labels, bq = states
+        t = np.asarray(t, float)
+        labels = [str(x) for x in labels]
+        bq = np.asarray(bq)
+    ik = labels.index("allen_key")
+    finger_indices = [
+        labels.index("fr3/fr3_leftfinger"),
+        labels.index("fr3/fr3_rightfinger"),
+    ]
+    key_pose = bq[:, ik]
+    Rk = _R_of_q_batch(key_pose[:, 3:])
+    ck = key_pose[:, :3] + np.einsum("fij,j->fi", Rk, box_c)
+    out = np.empty((len(t), 2), dtype=float)
+    for side, fi in enumerate(finger_indices):
+        finger_pose = bq[:, fi]
+        Rf = _R_of_q_batch(finger_pose[:, 3:])
+        cf = (finger_pose[:, :3]
+              + np.einsum("fij,j->fi", Rf, PAD_BOX_C))
+        out[:, side] = sat_overlap_batch(
+            Rf, cf, PAD_BOX_H, Rk, ck, box_h)
+    return t, out
 
 
 # ── the rollout ─────────────────────────────────────────────────────────
@@ -805,15 +904,19 @@ def run(mode: str):
     T_K0 = h["T_K0"]
 
     # ── arm start: parked above the pick, elbow-up branch ───────────────
-    T_tcp_pick = T_K0 @ G_NOM
+    in_hand = h["in_hand"]
+    if in_hand and not GS.GS_ON:
+        raise ValueError("AK_START_IN_HAND requires GelSight")
+    T_tcp_pick = h["T_initial"] @ h["G_start"]
     p_pick, R_pick = T_tcp_pick[:3, 3], T_tcp_pick[:3, :3]
-    p_park = p_pick + np.array([0.0, 0.0, 0.060])
+    p_park = p_pick.copy() if in_hand else p_pick + np.array([0.0, 0.0, 0.060])
     jq = rig.ik.joint_q.numpy()
     jq[0, :7] = ARM_SEED
     rig.ik.joint_q.assign(jq)
     q_start = rig.solve_arm_start(p_park, HP.quat_of_R(R_pick))
-    b.joint_q[7:9] = [F_OPEN_DOF, F_OPEN_DOF]
-    b.joint_target_q[7:9] = [F_OPEN_DOF, F_OPEN_DOF]
+    f_start = F_TOUCH_DOF - 0.3 * MM if in_hand else F_OPEN_DOF
+    b.joint_q[7:9] = [f_start, f_start]
+    b.joint_target_q[7:9] = [f_start, f_start]
     T_off = HP.tcp_offset_from_link7(rig)
     print(f"[{name}] arm start q {np.round(q_start[:7], 3)}, TCP err "
           f"{np.linalg.norm(rig.ik.tcp_pose()[:3] - p_park) / MM:.2f} mm")
@@ -878,6 +981,32 @@ def run(mode: str):
                                   fps=rig.fps, fov_deg=float(CAM_FOV),
                                   cam2_pos=cam2_p, cam2_target=cam2_t)
     model = rig.model
+    seat_finger_ke_scale = float(os.environ.get(
+        "AK_GS_SEAT_FINGER_KE_SCALE", "1.0"))
+    if not 1.0 <= seat_finger_ke_scale <= 1.25:
+        raise ValueError("AK_GS_SEAT_FINGER_KE_SCALE must be in [1.0, 1.25]")
+    seat_press_deadband = float(os.environ.get(
+        "AK_GS_SEAT_PRESS_DEADBAND_N", "0.3"))
+    if (not np.isfinite(seat_press_deadband)
+            or not 0.1 <= seat_press_deadband <= 0.3):
+        raise ValueError(
+            "AK_GS_SEAT_PRESS_DEADBAND_N must be finite and in [0.1, 0.3]")
+    seat_grip_min = float(os.environ.get("AK_GS_SEAT_GRIP_MIN_N", "10.0"))
+    seat_grip_max = float(os.environ.get("AK_GS_SEAT_GRIP_MAX_N", "12.0"))
+    if (not np.isfinite(seat_grip_min) or not np.isfinite(seat_grip_max)
+            or not 10.0 <= seat_grip_min < seat_grip_max <= 14.0):
+        raise ValueError(
+            "AK_GS_SEAT_GRIP_MIN_N/AK_GS_SEAT_GRIP_MAX_N must be finite "
+            "and satisfy 10.0 <= min < max <= 14.0")
+    seat_grip_target = (seat_grip_min, seat_grip_max)
+    seat_grip_is_default = seat_grip_target == (10.0, 12.0)
+    # The FR3 is authored first, so its finger drives are dofs 7 and 8.
+    # Read the finalized model -- not the builder -- because GS_FINGER_KE may
+    # have overridden the authored gains in GelSightRig.finalize().
+    finger_ke_base = np.asarray(model.joint_target_ke.numpy()[7:9],
+                                dtype=float).copy()
+    if not np.all(np.isfinite(finger_ke_base)) or np.any(finger_ke_base <= 0.0):
+        raise RuntimeError("initialized finger stiffness must be finite and positive")
     # kit colours (after the recorder's studio palette): yellow block, grey
     # screw, black key
     sc = model.shape_color.numpy()
@@ -898,6 +1027,27 @@ def run(mode: str):
     thread = ThreadModel(rig.solver, model, j_z, j_scr, float(q0),
                          LOOSE_PRELOAD0 if mode == "loosen" else 0.0)
     rig.solver = thread
+    seat_notify_flag = None
+    if seat_finger_ke_scale > 1.0:
+        from newton import ModelFlags
+        if not hasattr(ModelFlags, "JOINT_DOF_PROPERTIES"):
+            raise RuntimeError(
+                "Newton ModelFlags.JOINT_DOF_PROPERTIES is required for "
+                "runtime finger stiffness updates")
+        notify_model_changed = getattr(
+            rig.solver, "notify_model_changed", None)
+        if not callable(notify_model_changed):
+            raise RuntimeError(
+                "active solver does not provide callable notify_model_changed")
+        seat_notify_flag = ModelFlags.JOINT_DOF_PROPERTIES
+        # Validate the installed Newton/solver interface before the 52 s
+        # rollout. No model write is needed: notify the initialized gains.
+        notify_model_changed(seat_notify_flag)
+        print(
+            f"[AK_SEAT_GRIP_INIT] newton={getattr(newton, '__version__', 'unknown')} "
+            f"base_ke={finger_ke_base.tolist()} "
+            f"target_scale={seat_finger_ke_scale:.3f} "
+            "notify=ModelFlags.JOINT_DOF_PROPERTIES status=ok", flush=True)
     # State-only policy QA definition.  Thresholds are references to the
     # existing constants; full success remains with verdict(), whose probe and
     # torque evidence cannot be inferred from a final policy state.
@@ -937,11 +1087,7 @@ def run(mode: str):
     droop = HP.DroopComp()
 
     def last(nm, key="force"):
-        if GS.GS_ON and nm in ("padL", "padR") and key == "force":
-            pad = "gel_left" if nm == "padL" else "gel_right"
-            frames = getattr(rig, "tactile_frames", {}).get(pad, ())
-            if frames:
-                return float(frames[-1].total_normal_force_n)
+        # PairProbe filters contacts to key shapes, unlike total gel load.
         hh = rig.probes[nm].history
         return hh[-1][key] if hh else 0.0
 
@@ -968,6 +1114,81 @@ def run(mode: str):
         about +z; clockwise (+q here) is -z."""
         return -sign * float(drive.history[-1]["tau"]) if drive.history else 0.0
 
+    # Explicit policy-only physics interface.  Scene capture returns this
+    # object with the finalized model, mechanism wrapper, probes and geometry;
+    # it never exposes or calls the expert control callback/state machine.
+    from force_bench.policy.allen_key_runtime import (
+        AllenKeyGeometryContext, AllenKeyPolicyRuntime,
+        AllenKeyPolicyThresholds)
+    key_loc_policy = rig.meshes["allen_key"][0].copy()
+    key_loc_policy.apply_translation(-c_K)
+    tip_loc_policy = h["tip"].copy()
+    tip_loc_policy.apply_translation(-c_K)
+    screw_loc_policy = h["head_w"].copy()
+    screw_loc_policy.apply_translation(-h["scr_c"])
+    recess_vertices_policy = screw_loc_policy.vertices
+    recess_vertices_policy = recess_vertices_policy[
+        (np.abs(recess_vertices_policy[:, 0]) < 0.0045)
+        & (np.abs(recess_vertices_policy[:, 1]) < 0.0045)
+        & (recess_vertices_policy[:, 2]
+           > (RECESS_FLOOR_Z - HEAD_CROP_Z) - 0.0042 - 0.001)]
+    policy_geometry = AllenKeyGeometryContext(
+        key_local_mesh=key_loc_policy,
+        tip_local_mesh=tip_loc_policy,
+        screw_local_mesh=screw_loc_policy,
+        screw_recess_points=np.asarray(recess_vertices_policy, float),
+        block_meshes={stem: rig.meshes[stem]
+                      for stem in ("block_top", "block_bottom")},
+        key_box_center=np.asarray(h["box_c"], float),
+        key_box_half=np.asarray(h["box_h"], float),
+        table_z_m=float(Z0),
+        envelope_low=np.array([-0.25, -0.25, Z0 - 0.01]),
+        envelope_high=np.array([0.35, 0.45, Z0 + 0.40]))
+    rig.policy_physics = AllenKeyPolicyRuntime(
+        rig=rig, thread=thread, drive_contacts=drive, mode=mode,
+        q_screw_index=q_scr, q_carriage_index=q_car,
+        key_body_index=ki, link7_body_index=i7,
+        T_body_key=T_bK, T_link7_tcp=T_off,
+        key_end_local=np.array([KEY_END_X, 0.0, KEY_LEG_Z]),
+        key_vertices_local=np.asarray(h["key_raw"].vertices[::5], float),
+        key_center_mass_local=np.asarray(h["key_raw"].center_mass, float),
+        screw_xy=SCREW_XY, head_top_z_m=Z0 + HEAD_TOP_Z,
+        block_yaw_rad=BLOCK_YAW, key_weight_N=weight, in_hand=in_hand,
+        return_reference_world=(
+            np.asarray(h["T_K0"][:3, 3], float) if in_hand else None),
+        return_reference_source=(
+            "nominal_table_pose_T_K0" if in_hand
+            else "first_measured_tool_pose"),
+        finger_ke_base=finger_ke_base,
+        finger_ke_scale=seat_finger_ke_scale,
+        notify_flag=seat_notify_flag,
+        thresholds=AllenKeyPolicyThresholds(
+            turn_min_deg=TIGHT_TURN_MIN_DEG,
+            seat_angle_tolerance_deg=SEAT_TOL_DEG,
+            head_rise_tolerance_m=0.2 * MM,
+            drive_torque_min_Nm=0.8 * TAU_TIGHT,
+            drive_contact_min_Nm=0.003,
+            contact_free_N=CONTACT_FREE_N,
+            insertion_depth_m=2.0 * MM,
+            radial_error_m=1.0 * MM,
+            flats_error_deg=15.0,
+            preload_fraction=PRELOAD_FRAC,
+            preload_min_Nm=PRELOAD_MIN,
+            preload_max_Nm=PRELOAD_MAX,
+            preload_release_deg=LOOSE_FREE_DEG,
+            probe_torque_Nm=PROBE_TAU,
+            probe_window_s=T["probe"],
+            probe_max_rotation_deg=1.0,
+            retreat_min_m=0.050,
+            stop_speed_m_s=0.005,
+            stop_duration_s=T_STILL_SETTLE,
+            # Expert release uses the mounted task joint coordinate.  With
+            # GelSight, each DOF includes finger_offset(); the original 1 mm
+            # release tolerance remains unchanged.
+            release_finger_dof_m=max(0.0, F_OPEN_DOF - 1.0 * MM),
+            tool_stop_speed_m_s=0.002),
+        geometry=policy_geometry)
+
     # ── expert state ────────────────────────────────────────────────────
     sign = 1.0 if mode == "tighten" else -1.0        # screw q direction
     dpsi = -sign                                      # hand orbit direction
@@ -983,7 +1204,18 @@ def run(mode: str):
               ins_depth=[], G_log=[], strokes=[], unwinds=[], turn_sub="run", t_sub=0.0,
               psi_seat=None, tau_pk=0.0, unw_ok=0,
               grip_stable_frames=0, grip_lost_frames=0, grasp_ref=None,
-              lift_preload=False)
+              lift_preload=False, seat_finger_ke_scale=1.0,
+              seat_finger_ke_dirty=False,
+              seat_trim_requested=0.0, seat_trim_actual=0.0,
+              seat_trim_floor_saturated=False,
+              seat_grip_ramp=0.0,
+              seat_grip_effective_min=10.0,
+              seat_grip_effective_max=12.0,
+              seat_grip_trim_saturated=False)
+    if in_hand:
+        st.update(ph="hold", t_start={"hold": 0.0}, G=h["G_start"].copy(),
+                  f=f_start, trim=f_start-F_CLOSE_DOF, t_starts=[("hold", 0.0)])
+        print("[AK_IN_HAND] free tool initialized in operating pose", flush=True)
     key_com_z0 = float((key_T(rig.s0.body_q.numpy())[:3, :3] @
                         h["key_raw"].center_mass + key_T(rig.s0.body_q.numpy())[:3, 3])[2])
     order = ORDER
@@ -1118,37 +1350,170 @@ def run(mode: str):
         # a slip of the key in the pinch is now in G itself, so the vertical
         # correction learned against the old G is dropped (re-learned in the
         # next insertion); the xy correction is re-learned by the end loop
+        if in_hand and GS.GS_ON:
+            spread = max(float(np.linalg.norm(g[:3, 3] - Gn[:3, 3])) for g in acc)
+            if min(last("padL"), last("padR")) < 2.5 or last("key_screw") > 0.1 or spread > 1.0 * MM:
+                raise _GraspFailure("unstable free-tool pose during regrasp measurement")
+            st["grasp_ref"] = np.linalg.inv(Gn)
+            print(f"[AK_REGRASP] stable reference updated; spread_mm={spread/MM:.3f}", flush=True)
         st["G"] = Gn
         st["corr"][2] = 0.0
         st["G_log"].append(np.round(Gn[:3, 3] / MM, 2).tolist())
         print(f"   in-hand pose re-measured: TCP in K moved {np.round(d, 2)} mm")
 
-    def press_servo(fz, target=PRESS_N, rate=0.5e-5):
+    def press_servo(fz, target=PRESS_N, rate=0.5e-5, limits=PRESS_LIM,
+                    deadband=0.3):
         err = target - fz
-        if abs(err) > 0.3:
-            st["press"] = float(np.clip(st["press"] + rate * np.sign(err), *PRESS_LIM))
+        if abs(err) > deadband:
+            st["press"] = float(np.clip(
+                st["press"] + rate * np.sign(err), *limits))
 
     def set_preload(tau):
         st["preload"] = float(tau)
         thread.set_preload(tau, screw_qz()[0])
 
+    def update_seat_finger_stiffness(t):
+        """Ramp finalized finger-drive gains and log seating grip diagnostics."""
+        active = (in_hand and GS.GS_ON and mode == "tighten"
+                  and st["seated"] and st["ph"] in ("turn", "seat_hold"))
+        if seat_finger_ke_scale != 1.0:
+            target = seat_finger_ke_scale if active else 1.0
+            current = float(st["seat_finger_ke_scale"])
+            # A full 1.0 -> configured-scale transition takes about 0.2 s.
+            max_step = (seat_finger_ke_scale - 1.0) / max(
+                1, int(round(0.2 * rig.fps)))
+            effective = current + float(np.clip(
+                target - current, -max_step, max_step))
+            if effective != current:
+                gains = model.joint_target_ke.numpy()
+                gains[7:9] = finger_ke_base * effective
+                # Mark before either operation: if assign or notify raises, the
+                # outer finally must still attempt an exact baseline restore.
+                st["seat_finger_ke_dirty"] = True
+                model.joint_target_ke.assign(gains)
+                # Newton 1.5 synchronizes MuJoCo Warp actuator gain/bias from
+                # the finalized Newton model through ModelFlags notification.
+                rig.solver.notify_model_changed(seat_notify_flag)
+                st["seat_finger_ke_scale"] = effective
+                if effective == 1.0:
+                    st["seat_finger_ke_dirty"] = False
+        if active and int(round(t * rig.fps)) % max(
+                1, int(round(rig.fps / 5))) == 0:
+            effective_ke = finger_ke_base * float(st["seat_finger_ke_scale"])
+            print(
+                f"[AK_SEAT_GRIP] phase={st['ph']} "
+                f"base_ke={finger_ke_base.tolist()} "
+                f"effective_ke={effective_ke.tolist()} "
+                f"target_grip_min_N={seat_grip_min:.3f} "
+                f"target_grip_max_N={seat_grip_max:.3f} "
+                f"effective_grip_min_N={st['seat_grip_effective_min']:.3f} "
+                f"effective_grip_max_N={st['seat_grip_effective_max']:.3f} "
+                f"padL_N={last('padL'):.3f} padR_N={last('padR'):.3f} "
+                f"trim_mm={st['seat_trim_actual']/MM:+.3f} "
+                f"trim_saturated={st['seat_grip_trim_saturated']} "
+                f"drive_torque_mNm={drive_tau()*1000:.2f} "
+                f"ramp_progress={st['seat_grip_ramp']:.3f}", flush=True)
+
+    def restore_seat_finger_stiffness():
+        """Restore exact finalized gains on every abnormal/early exit."""
+        if seat_finger_ke_scale == 1.0 or not st["seat_finger_ke_dirty"]:
+            return
+        gains = model.joint_target_ke.numpy()
+        gains[7:9] = finger_ke_base
+        model.joint_target_ke.assign(gains)
+        rig.solver.notify_model_changed(seat_notify_flag)
+        st["seat_finger_ke_scale"] = 1.0
+        # Clear only after both the model write and live-solver notification
+        # have completed successfully.
+        st["seat_finger_ke_dirty"] = False
+
     def grip_cmd():
-        """Finger target: F_CLOSE_DOF plus a slow admittance trim that only
-        acts when the mean pad force leaves GRIP_BAND (GelSight readiness)."""
-        F = 0.5 * (last("padL") + last("padR"))
+        """Finger target with one bounded admittance controller for all phases."""
+        left, right = last("padL"), last("padR")
+        F = 0.5 * (left + right)
         lift_grip = GS.GS_ON and (st["ph"] in ("lift", "lifthold") or
                                   (st["ph"] == "hold" and st["lift_preload"]))
         band = (GS_LIFT_GRIP_BAND if lift_grip else
                 (GS_PICK_GRIP_BAND if GS.GS_ON and st["ph"] == "hold"
-                 else GRIP_BAND))
-        trim_step = GS_GRIP_TRIM_STEP if GS.GS_ON and st["ph"] in (
-            "hold", "lift", "lifthold") else GRIP_TRIM_STEP
-        trim_max = GS_GRIP_TRIM_MAX if GS.GS_ON and st["ph"] in (
-            "hold", "lift", "lifthold") else GRIP_TRIM_MAX
-        if F < band[0]:
-            st["trim"] = max(-trim_max, st["trim"] - trim_step)
-        elif F > band[1]:
+                 else (GS_WORK_GRIP_BAND if st["ph"] in
+                       ("insert", "reinsert", "turn", "seat_hold", "extract")
+                       else GS_FREE_GRIP_BAND) if GS.GS_ON else GRIP_BAND))
+        # Preserve the original 10--12 N pre-seat/reinsert behavior.  The
+        # configurable enhancement is stricter and only applies after seating
+        # in turn/seat_hold; no second force controller is introduced.
+        legacy_seat_band = (
+            in_hand and GS.GS_ON and mode == "tighten"
+            and st["ph"] in ("reinsert", "turn", "seat_hold")
+            and (st["seated"] or np.degrees(screw_qz()[0]) >= -10.0))
+        seat_grip_active = (
+            in_hand and GS.GS_ON and mode == "tighten"
+            and st["seated"] and st["ph"] in ("turn", "seat_hold"))
+        if legacy_seat_band:
+            band = (10.0, 12.0)
+        if seat_grip_is_default:
+            # Exact V23 control path: the default never interpolates its band.
+            st["seat_grip_ramp"] = 1.0 if seat_grip_active else 0.0
+        elif seat_grip_active:
+            st["seat_grip_ramp"] = min(
+                1.0, st["seat_grip_ramp"]
+                + 1.0 / max(1, int(round(0.2 * rig.fps))))
+            alpha = st["seat_grip_ramp"]
+            band = (
+                10.0 + alpha * (seat_grip_min - 10.0),
+                12.0 + alpha * (seat_grip_max - 12.0),
+            )
+        else:
+            # unwind/extract and every non-seating phase immediately resume
+            # their original bands; the next seating entry starts a fresh ramp.
+            st["seat_grip_ramp"] = 0.0
+        st["seat_grip_effective_min"] = float(band[0])
+        st["seat_grip_effective_max"] = float(band[1])
+
+        trim_step = (GS_GRIP_TRIM_STEP if GS.GS_ON
+                     and st["ph"] in ("hold", "lift", "lifthold")
+                     else GRIP_TRIM_STEP)
+        trim_max = GS_GRIP_TRIM_MAX if GS.GS_ON else GRIP_TRIM_MAX
+        bilateral_control = GS.GS_ON and st["ph"] in HELD
+        low = min(left, right) if bilateral_control else F
+        high = max(left, right) if bilateral_control else F
+        if high > band[1]:
             st["trim"] = min(trim_max, st["trim"] + trim_step)
+        elif low < band[0]:
+            st["trim"] = max(-trim_max, st["trim"] - trim_step)
+        if bilateral_control:
+            conflict = low < band[0] and high > band[1]
+            count = st.get("grip_diag_count", 0)
+            st["grip_diag_count"] = count + 1
+            if (count % max(1, int(rig.fps / 5)) == 0
+                    or (conflict and not st.get("grip_diag_conflict", False))):
+                print(
+                    f"[AK_GRIP] phase={st['ph']} L={left:.3f} R={right:.3f} "
+                    f"min={low:.3f} max={high:.3f} mean={F:.3f} band={band} "
+                    f"trim_mm={st['trim']/MM:.3f} "
+                    f"stable_frames={st['grip_stable_frames']} "
+                    f"lift_preload={st['lift_preload']} conflict={conflict}",
+                    flush=True)
+            st["grip_diag_conflict"] = conflict
+        st["seat_trim_requested"] = float(st["trim"])
+        st["seat_trim_floor_saturated"] = False
+        if GS.GS_ON:
+            gap = 0.2 * MM if in_hand and mode == "tighten" \
+                and legacy_seat_band else GS_MIN_FACE_GAP
+            if in_hand and mode == "tighten" and legacy_seat_band:
+                seat_gap = float(os.environ.get("AK_GS_SEAT_GAP_MM", "0.2"))
+                if not 0.0 <= seat_gap <= 0.2:
+                    raise ValueError(
+                        "AK_GS_SEAT_GAP_MM must be in [0.0, 0.2]")
+                gap = seat_gap * MM
+            floor = PAD_FACE_OFF + GS.finger_offset() + 0.5 * gap
+            floor_trim = floor - F_CLOSE_DOF
+            st["trim"] = max(st["trim"], floor_trim)
+            st["seat_trim_floor_saturated"] = bool(
+                st["seat_trim_requested"] < floor_trim - 1.0e-12)
+        st["seat_trim_actual"] = float(st["trim"])
+        st["seat_grip_trim_saturated"] = bool(
+            st["seat_trim_floor_saturated"]
+            or abs(st["trim"]) >= trim_max - 1.0e-12)
         return F_CLOSE_DOF + st["trim"]
 
     def end_stroke(t, q):
@@ -1172,6 +1537,33 @@ def run(mode: str):
         head = Z0 + HEAD_TOP_Z + zsc            # MEASURED head top / recess floor
         floor = Z0 + RECESS_FLOOR_Z + zsc
         ph = st["ph"]
+        if GS.GS_ON and ph in HELD and ph != "hold":
+            lift = float((TK[:3, :3] @ h["key_raw"].center_mass + TK[:3, 3])[2]) - key_com_z0
+            relative = np.linalg.inv(Tt) @ TK
+            ref = st["grasp_ref"]
+            slip = float(np.linalg.norm(relative[:3, 3] - ref[:3, 3])) if ref is not None else 0.0
+            if in_hand:
+                G_now = np.linalg.inv(TK) @ Tt
+                # TCP projection along the straight leg must remain on its
+                # analytic collision segment; never reset the geometric guard.
+                # Measure translation at the TCP in tool coordinates, not
+                # at the remote tool origin rotating around the pinch.
+                G_ref = np.linalg.inv(ref)
+                slip = float(np.linalg.norm(G_now[:3, 3] - G_ref[:3, 3]))
+                pinch_x = float(G_now[0, 3])
+                if not KEY_BOX_X0 <= pinch_x <= KEY_TIP_CROP_X:
+                    raise _GraspFailure(f"tool outside straight-leg grasp range: {pinch_x/MM:.2f} mm")
+                cumulative = float(np.linalg.norm(G_now[:3, 3] - np.linalg.inv(st["initial_grasp_ref"])[:3, 3]))
+                st["max_cumulative_slip_mm"] = max(st.get("max_cumulative_slip_mm", 0.0), cumulative/MM)
+            if slip > 0.010:
+                raise _GraspFailure(f"tool slipped relative to TCP in {ph}: {slip/MM:.2f} mm")
+            if ph == "lifthold" and lift < 0.050:
+                raise _GraspFailure(f"actual tool lift insufficient: {lift/MM:.2f} mm")
+            if ph not in ("lift", "lower"):
+                lost = min(last("padL"), last("padR")) < GS_LIFT_LOST_FORCE_N
+                st["grip_lost_frames"] = st["grip_lost_frames"] + 1 if lost else 0
+                if st["grip_lost_frames"] >= max(1, int(round(0.1 * rig.fps))):
+                    raise _GraspFailure(f"key-specific bilateral contact lost in {ph}")
         s5 = HP.smooth5
         f_cmd = st["f"]
         p, R = st["p"], st["R"]
@@ -1210,7 +1602,13 @@ def run(mode: str):
                     st["lift_preload"] = True
                     st["grip_stable_frames"] = 0
                 elif st["lift_preload"] and stable_s >= GS_LIFT_PRELOAD_S:
-                    go("lift", t)
+                    st["grasp_ref"] = np.linalg.inv(Tt) @ TK
+                    if in_hand:
+                        st["initial_grasp_ref"] = st["grasp_ref"].copy()
+                        st["G"] = np.linalg.inv(TK) @ Tt
+                        go("hover", t)
+                    else:
+                        go("lift", t)
                 elif t - st["t0"] >= GS_HOLD_MAX_S:
                     raise _GraspFailure(
                         f"bilateral GelSight grip did not remain above "
@@ -1251,7 +1649,15 @@ def run(mode: str):
             p = st["from_p"] + (p_t - st["from_p"]) * u
             R = slerpR(st["from_R"], R_t, u)
             if t - st["t0"] >= T["carry"]:
-                go("tilt", t)
+                if not GS.GS_ON:
+                    go("tilt", t)
+                else:
+                    ready = min(last("padL"), last("padR")) >= GS_FREE_GRIP_BAND[0] and max(last("padL"), last("padR")) <= GS_FREE_GRIP_BAND[1]
+                    st["carry_ready_frames"] = st.get("carry_ready_frames", 0) + 1 if ready else 0
+                    if st["carry_ready_frames"] >= max(1, int(round(0.3 * rig.fps))):
+                        go("tilt", t)
+                    elif t - st["t0"] >= T["carry"] + 5.0:
+                        raise _GraspFailure("working grip not established before tilt")
         elif ph == "tilt":
             T_h = key_drive_pose(st["psi_start"], head + HOVER_DZ)
             _, R_h = tcp_for_key(T_h)
@@ -1313,7 +1719,26 @@ def run(mode: str):
             # vertical press servo on the measured key -> screw force; the
             # floor it is bounded against follows the head down its thread
             fz = last_vec("key_screw")[2]
-            press_servo(fz)
+            seat_press = PRESS_N
+            press_limits = PRESS_LIM
+            press_deadband = 0.3
+            if in_hand and GS.GS_ON and mode == "tighten" and st["seated"]:
+                seat_press = float(os.environ.get("AK_GS_SEAT_PRESS_N", "0.5"))
+                if not 0.5 <= seat_press <= 1.5:
+                    raise ValueError("AK_GS_SEAT_PRESS_N must be in [0.5, 1.5]")
+                seat_press_max_mm = float(os.environ.get("AK_GS_SEAT_PRESS_MAX_MM", "0.4"))
+                if not 0.4 <= seat_press_max_mm <= 0.8:
+                    raise ValueError("AK_GS_SEAT_PRESS_MAX_MM must be in [0.4, 0.8]")
+                press_limits = (PRESS_LIM[0], seat_press_max_mm * MM)
+                press_deadband = seat_press_deadband
+            press_error = seat_press - fz
+            servo_active = abs(press_error) > press_deadband
+            press_servo(
+                fz, seat_press, limits=press_limits,
+                deadband=press_deadband)
+            if in_hand and GS.GS_ON and mode == "tighten" and st["seated"] and int(round(t * rig.fps)) % 20 == 0:
+                saturated = any(abs(st["press"] - lim) < 1e-9 for lim in press_limits)
+                print(f"[AK_SEAT_PRESS] target={seat_press:.2f}N actual={fz:.2f}N pads={last('padL'):.2f}/{last('padR'):.2f}N torque={drive_tau()*1000:.2f}mNm press_mm={st['press']/MM:.3f} press_max_mm={press_limits[1]/MM:.3f} saturated={saturated} deadband_N={press_deadband:.3f} error_N={press_error:.3f} servo_active={servo_active}", flush=True)
             sub = st["turn_sub"]
             tau_now = drive_tau()
             st["tau_pk"] = max(st["tau_pk"], tau_now)
@@ -1325,8 +1750,15 @@ def run(mode: str):
                     st["turn_sub"], st["t_sub"] = "dwell", t
             elif sub == "ot":
                 # torque up: creep on until the recess carries TAU_TIGHT
-                st["psi"] = st["psi"] + dpsi * OT_RATE / rig.fps
-                if tau_now >= TAU_TIGHT or abs(np.degrees(st["psi"] - st["psi_seat"])) >= OT_MAX_DEG:
+                rate = OT_RATE * 0.5 if in_hand and GS.GS_ON else OT_RATE
+                elapsed = t - st["t_seat"]
+                if not (in_hand and GS.GS_ON) or min(last("padL"), last("padR")) >= 6.0:
+                    st["psi"] = st["psi"] + dpsi * rate / rig.fps
+                timed_out = in_hand and GS.GS_ON and elapsed >= 10.0
+                if timed_out:
+                    print(f"[AK_SEAT_TIMEOUT] torque={tau_now*1000:.2f} mNm; ending torque attempt", flush=True)
+                ot_limit = 35.0 if in_hand and GS.GS_ON else OT_MAX_DEG
+                if timed_out or tau_now >= TAU_TIGHT or abs(np.degrees(st["psi"] - st["psi_seat"])) >= ot_limit:
                     print(f"   torqued up: {tau_now * 1000:.1f} mN.m after "
                           f"{abs(np.degrees(st['psi'] - st['psi_seat'])):.1f} deg of over-travel")
                     st["ot_deg"] = round(abs(float(np.degrees(st["psi"] - st["psi_seat"]))), 1)
@@ -1354,6 +1786,9 @@ def run(mode: str):
             # stroke's sense -- lifting a wound-up key drags on the recess
             # walls and slips it in the pinch (reviewer, round 1: 28.6 mN.m
             # at the start of the extraction, 6.7 N on the walls)
+            # Seating may use a larger axial compensation bound.  Return to
+            # the original bound before unwinding so extraction never inherits it.
+            st["press"] = float(np.clip(st["press"], *PRESS_LIM))
             fz = last_vec("key_screw")[2]
             press_servo(fz, PRESS_UNWIND_N)
             tau_dir = drive_tau_dir()
@@ -1452,6 +1887,10 @@ def run(mode: str):
             R = slerpR(st["from_R"], R_t, s5(frac(t)))
             p = st["from_p"]
             if t - st["t0"] >= T["untilt"]:
+                if in_hand and GS.GS_ON:
+                    st["G_acc"] = [np.linalg.inv(TK) @ Tt]
+                    regrasp_commit()
+                    st["corr"] = np.zeros(3)
                 go("carryback", t)
         elif ph == "carryback":
             T_pl = T_K0 @ st["G"]
@@ -1470,6 +1909,9 @@ def run(mode: str):
             v = 0.015 if low > 3.0 * MM else 0.003
             p = st["p"] - np.array([0.0, 0.0, v / rig.fps])
             R = (T_K0 @ st["G"])[:3, :3]
+            if in_hand and GS.GS_ON and low > 3.0 * MM:
+                err_xy = T_K0[:2, 3] - TK[:2, 3]
+                p[:2] += np.clip(0.15 * err_xy, -0.0005, 0.0005)
             if low <= 0.3 * MM or last_vec("key_table")[2] > 0.5 * weight \
                     or t - st["t0"] > T_PLACE_MAX:
                 st["place_low_mm"] = round(low / MM, 3)
@@ -1498,6 +1940,7 @@ def run(mode: str):
             f_cmd = grip_cmd()
         if st["ph"] in ("retreat", "still", "probe"):
             f_cmd = F_OPEN_DOF
+        update_seat_finger_stiffness(t)
 
         # seat bookkeeping and the preload model
         if mode == "tighten" and st["seated"] and st["ph"] in ("turn", "seat_hold"):
@@ -1569,19 +2012,22 @@ def run(mode: str):
                 "seat_preload_mNm": round(thread.preload * 1000, 2)}
 
     try:
-        rec = rig.run(T_BUDGET, control, extra)
-    except _GraspFailure as error:
-        report = grasp_check_report()
-        report.update(status="failed", reason=str(error), stable_hold=False)
-        print("GRASP_CHECK " + json.dumps(report), flush=True)
-        return report
-    except StopRun:
-        if grasp_check:
+        try:
+            rec = rig.run(T_BUDGET, control, extra)
+        except _GraspFailure as error:
             report = grasp_check_report()
+            report.update(status="failed", reason=str(error), stable_hold=False)
             print("GRASP_CHECK " + json.dumps(report), flush=True)
             return report
-        rec = rig.rec
-        print(f"[{name}] rollout ended at t={len(rec.times) / rig.fps:.2f}s (phase {st['ph']})")
+        except StopRun:
+            if grasp_check:
+                report = grasp_check_report()
+                print("GRASP_CHECK " + json.dumps(report), flush=True)
+                return report
+            rec = rig.rec
+            print(f"[{name}] rollout ended at t={len(rec.times) / rig.fps:.2f}s (phase {st['ph']})")
+    finally:
+        restore_seat_finger_stiffness()
     paths = rec.save("rollout", force_keys=["padL_N", "padR_N", "key_screw_N",
                                             "drive_torque_mNm", "probe_torque_mNm"])
     print("saved:", paths)
@@ -1614,7 +2060,11 @@ TITLE = {"tighten": "Tighten screw with Allen key", "loosen": "Loosen screw with
 def verdict(rig, mode, name, paths, log, st, h, weight, q0):
     """appendix_qa.json: the appendix criterion item by item, plus the user's
     additions (picked up from the table, put back on the table)."""
+    qa_total_start = time.perf_counter()
+    stage_start = time.perf_counter()
     qa = rig.qa(paths)
+    print(f"[QA_TIMING] stage=qa_init elapsed_s={time.perf_counter()-stage_start:.3f}",
+          flush=True)
     L = {k: np.array([r[k] for r in log]) for k in log[0]}
     t = L["t"]
     ts = st["t_start"]
@@ -1627,28 +2077,56 @@ def verdict(rig, mode, name, paths, log, st, h, weight, q0):
         return (t >= a) & (t <= b_)
 
     crit = {}
+    required = {"hover", "open", "lower", "up", "still", "probe"}
+    if not h["in_hand"]:
+        required.update(("descend", "lift", "tilt"))
+    missing = sorted(required - set(ts))
+    if missing or t_end < ts.get("probe", t_end) + 2 * T["probe"] - 2 / rig.fps:
+        crit["complete_trajectory"] = {
+            "pass": False, "missing_phases": missing, "last_phase": st["ph"],
+            "duration_s": t_end, "final_screw_deg": float(q_deg[-1]),
+            "final_screw_rise_mm": float(z_mm[-1]),
+            "peak_drive_torque_mNm": float(np.abs(L["tau"]).max() * 1000),
+            "reason": "incomplete phase sequence or probe duration"}
+        qa.report["checks"].update(crit)
+        qa.report["pass"] = False
+        report = rig.finish(qa)
+        return save_appendix_verdict(rig, task=TITLE[mode],
+                                     source="Allen key incomplete trajectory",
+                                     spec=SPEC[mode], criteria=crit, physics_qa=report,
+                                     changes=["Incomplete rollout; not a successful demonstration"])
     # ── picked up from the table by a fingertip pinch ───────────────────
-    rest0 = win(0.2, ts["descend"])
-    lift_w = win(ts["lift"], ts["tilt"])
-    held = win(ts["lift"] + 0.3, ts["open"])
-    both = float(((L["padL"][held] > 0.5) & (L["padR"][held] > 0.5)).mean())
-    rise = float((L["com_z"][lift_w].max() - L["com_z"][0]) / MM)
-    tab_air = float(L["table"][win(ts["lift"] + 0.5, ts["lower"])].max())
-    crit["picked_up_from_table"] = {
-        "pass": bool(abs(L["table_fz"][rest0].mean() - weight) < 0.3 * weight and rise > 50.0
-                     and both > 0.98 and tab_air < 0.01),
-        "table_support_at_start_N": round(float(L["table_fz"][rest0].mean()), 4),
-        "key_weight_N": round(weight, 4),
-        "lift_mm": round(rise, 1),
-        "both_pads_loaded_fraction_while_held": round(both, 3),
-        "pad_force_mean_while_held_N": [round(float(L["padL"][held].mean()), 2),
-                                        round(float(L["padR"][held].mean()), 2)],
-        "pad_force_min_while_held_N": [round(float(L["padL"][held].min()), 2),
-                                       round(float(L["padR"][held].min()), 2)],
-        "table_contact_in_air_max_N": round(tab_air, 4),
-        "note": "lying flat on the table at t=0; a top-down pinch across the long leg's "
-                "5 mm width; no joint, weld or kinematic attachment exists between the "
-                "robot and the key"}
+    if h["in_hand"]:
+        held = win(ts["hover"], ts["open"])
+        both = float(((L["padL"][held] > 0.5) & (L["padR"][held] > 0.5)).mean())
+        tab_air = float(L["table"][win(ts["hover"], ts["lower"])].max())
+        crit["initially_held_tool"] = {
+            "pass": bool(both > 0.98 and tab_air < 0.01),
+            "both_pads_loaded_fraction_while_held": both,
+            "table_contact_in_air_max_N": tab_air,
+            "note": "free rigid tool initialized between pads; no attachment"}
+    else:
+        rest0 = win(0.2, ts["descend"])
+        lift_w = win(ts["lift"], ts["tilt"])
+        held = win(ts["lift"] + 0.3, ts["open"])
+        both = float(((L["padL"][held] > 0.5) & (L["padR"][held] > 0.5)).mean())
+        rise = float((L["com_z"][lift_w].max() - L["com_z"][0]) / MM)
+        tab_air = float(L["table"][win(ts["lift"] + 0.5, ts["lower"])].max())
+        crit["picked_up_from_table"] = {
+            "pass": bool(abs(L["table_fz"][rest0].mean() - weight) < 0.3 * weight and rise > 50.0
+                         and both > 0.98 and tab_air < 0.01),
+            "table_support_at_start_N": round(float(L["table_fz"][rest0].mean()), 4),
+            "key_weight_N": round(weight, 4),
+            "lift_mm": round(rise, 1),
+            "both_pads_loaded_fraction_while_held": round(both, 3),
+            "pad_force_mean_while_held_N": [round(float(L["padL"][held].mean()), 2),
+                                            round(float(L["padR"][held].mean()), 2)],
+            "pad_force_min_while_held_N": [round(float(L["padL"][held].min()), 2),
+                                           round(float(L["padR"][held].min()), 2)],
+            "table_contact_in_air_max_N": round(tab_air, 4),
+            "note": "lying flat on the table at t=0; a top-down pinch across the long leg's "
+                    "5 mm width; no joint, weld or kinematic attachment exists between the "
+                    "robot and the key"}
 
     # ── the screw ───────────────────────────────────────────────────────
     t_probe = ts.get("probe", t_end)
@@ -1786,7 +2264,7 @@ def verdict(rig, mode, name, paths, log, st, h, weight, q0):
 
     # ── put back on the table ───────────────────────────────────────────
     fin = win(ts.get("still", t_end), t_end)
-    p0 = np.array([L["key_x"][0], L["key_y"][0]])
+    p0 = h["T_K0"][:2, 3] if h["in_hand"] else np.array([L["key_x"][0], L["key_y"][0]])
     pf = np.array([L["key_x"][fin][-1], L["key_y"][fin][-1]])
     disp = float(np.linalg.norm(pf - p0) / MM)
     comv = float(np.abs(np.diff(L["com_z"][fin])).max() * rig.fps / MM) if fin.sum() > 1 else 0.0
@@ -1824,11 +2302,10 @@ def verdict(rig, mode, name, paths, log, st, h, weight, q0):
     rel_c = qa.report["checks"]["released_and_clear"]
     rel_c["pass"] = bool(rel_c["pass"] and moved >= 0.050)
     crit["released_and_clear"] = rel_c
-    d = np.load(rig.out_dir / "rollout_states.npz", allow_pickle=True)
-    labels = list(d["body_labels"])
+    labels = qa.labels
     arm_ix = [i for i, l in enumerate(labels) if str(l).startswith("fr3/")]
-    m = d["t"] >= ts.get("still", t_end) + T_STILL_SETTLE
-    v_arm = float(np.linalg.norm(np.diff(d["body_q"][m][:, arm_ix, :3], axis=0),
+    m = qa.t >= ts.get("still", t_end) + T_STILL_SETTLE
+    v_arm = float(np.linalg.norm(np.diff(qa.body_q[m][:, arm_ix, :3], axis=0),
                                  axis=-1).max()) * rig.fps if m.sum() > 1 else 0.0
     crit["robot_stopped"] = {"pass": bool(v_arm < 0.005),
                              "max_link_speed_final_window_mm_s": round(v_arm / MM, 3),
@@ -1840,10 +2317,10 @@ def verdict(rig, mode, name, paths, log, st, h, weight, q0):
     # in-hand twist of the key about its own leg: K_y seen from link7,
     # relative to the pose measured at lifthold
     k7 = np.c_[L["ky7x"], L["ky7y"], L["ky7z"]]
-    i_ref = int(np.searchsorted(t, ts["carry"]))
+    i_ref = int(np.searchsorted(t, ts.get("carry", ts.get("hover", 0.0))))
     ref = k7[i_ref] / np.linalg.norm(k7[i_ref])
     tw = np.degrees(np.arccos(np.clip(k7 @ ref / np.linalg.norm(k7, axis=1), -1.0, 1.0)))
-    held_m = np.isin(ph_names, list(HELD)) & (t >= ts["carry"])
+    held_m = np.isin(ph_names, list(HELD)) & (t >= ts.get("carry", ts.get("hover", 0.0)))
     spikes = {}
     for k in ("padL", "padR"):
         dev = L[k][1:-1] - 0.5 * (L[k][:-2] + L[k][2:])
@@ -1864,6 +2341,7 @@ def verdict(rig, mode, name, paths, log, st, h, weight, q0):
         "in_hand_tcp_in_key_frame_mm": np.round(st["G"][:3, 3] / MM, 2).tolist(),
         "in_hand_pose_log_mm": st["G_log"],
         "grip_trim_final_mm": round(st["trim"] / MM, 3),
+        "max_cumulative_slip_mm": st.get("max_cumulative_slip_mm"),
         "pad_force_single_frame_jumps_over_1N": spikes,
         "phase_start_s": {k: round(float(v), 2) for k, v in ts.items()}}
 
@@ -1879,19 +2357,32 @@ def verdict(rig, mode, name, paths, log, st, h, weight, q0):
     rec_pts = rv[(np.abs(rv[:, 0]) < 0.0045) & (np.abs(rv[:, 1]) < 0.0045)
                  & (rv[:, 2] > (RECESS_FLOOR_Z - HEAD_CROP_Z) - 0.0042 - 0.001)]
     # the key end vs the recess, both ways, below the cam-out interference
+    stage_start = time.perf_counter()
     qa.check_penetration(
         [("allen_key", tip_loc, "screw", scr_loc),
          ("screw", trimesh.Trimesh(vertices=rec_pts, process=False), "allen_key", key_loc)],
         tol=0.0005, n_samples=240)
+    print(f"[QA_TIMING] stage=mesh_penetration elapsed_s="
+          f"{time.perf_counter()-stage_start:.3f}", flush=True)
     for stem in ("block_top", "block_bottom"):
+        stage_start = time.perf_counter()
         tm, c = rig.meshes[stem]
-        HP.pen_static_fast(qa, "allen_key", key_loc, tm, c, f"allen_key->{stem}", tol=0.0010)
+        HP.pen_static_fast(
+            qa, "allen_key", key_loc, tm, c,
+            f"allen_key->{stem}", tol=0.0010)
+        print(f"[QA_TIMING] stage=static_{stem} elapsed_s="
+              f"{time.perf_counter()-stage_start:.3f}", flush=True)
     pen = qa.report["checks"]["penetration"]
     zmin = float((L["low_z"] - Z0).min())
     pen["pairs"]["allen_key->table_top"] = {"min_vertex_z_above_top_mm": round(zmin / MM, 3),
                                            "pass": bool(zmin > -0.0010)}
     # the pinch: fingertip pad boxes vs the key's leg box, every frame
-    t_s, ov = pad_key_overlap(rig.out_dir / "rollout_states.npz", h["box_c"], h["box_h"])
+    stage_start = time.perf_counter()
+    t_s, ov = pad_key_overlap(
+        rig.out_dir / "rollout_states.npz", h["box_c"], h["box_h"],
+        states=(qa.t, qa.labels, qa.body_q))
+    print(f"[QA_TIMING] stage=pad_key_overlap elapsed_s="
+          f"{time.perf_counter()-stage_start:.3f}", flush=True)
     pad_tol = 0.00075
     for s, nm in enumerate(("fr3_leftfinger_pad->key_leg", "fr3_rightfinger_pad->key_leg")):
         j = int(np.argmax(ov[:, s]))
@@ -1903,14 +2394,21 @@ def verdict(rig, mode, name, paths, log, st, h, weight, q0):
                    "needs), key <-> block halves and table top at 1.0 mm, fingertip pads <-> "
                    "the key's leg box at 0.75 mm (SAT depth, every frame)")
     pen["pass"] = bool(all(v.get("pass", True) for v in pen["pairs"].values()))
-    qa.check_envelope(["allen_key", "screw"], [-0.25, -0.25, Z0 - 0.01], [0.35, 0.45, Z0 + 0.40])
+    stage_start = time.perf_counter()
+    qa.check_envelope(
+        ["allen_key", "screw"],
+        [-0.25, -0.25, Z0 - 0.01],
+        [0.35, 0.45, Z0 + 0.40])
+    print(f"[QA_TIMING] stage=envelope elapsed_s="
+          f"{time.perf_counter()-stage_start:.3f}", flush=True)
     for k_, c_ in crit.items():
         qa.report["checks"][k_] = c_
     qa.report["pass"] = all(c.get("pass", True) for c in qa.report["checks"].values())
+    report_start = time.perf_counter()
     report = rig.finish(qa)
     changes = [
-        "starts with the Allen key lying flat on the table (appendix: in hand); picked up "
-        "by a top-down pinch across the long leg, put back where it was at the end",
+        ("starts with a free Allen key between the pads in operating pose; returns to table" if h["in_hand"] else
+         "starts with the Allen key lying flat on the table; picked up by a top-down pinch and returned"),
         "kit parts (assets/bodies_kit/allen_key, screw_block); no sim Allen-key task existed",
         "the long leg drives the screw: the key is tilted 90 deg in free air by the hand "
         "(horizontal hand), and the hand ORBITS the screw axis to turn it; strokes of "
@@ -1933,8 +2431,14 @@ def verdict(rig, mode, name, paths, log, st, h, weight, q0):
         "visual only: the whole screw is drawn (the collider is its head); kit colours "
         "(yellow block, grey screw, black key)",
     ]
-    return save_appendix_verdict(rig, task=TITLE[mode],
-                                 source="new task (no suite counterpart); thread model after "
-                                        "appendix_tasks/_screwdriver_table.py",
-                                 spec=SPEC[mode], criteria=crit, physics_qa=report,
-                                 changes=changes)
+    result = save_appendix_verdict(
+        rig, task=TITLE[mode],
+        source="new task (no suite counterpart); thread model after "
+               "appendix_tasks/_screwdriver_table.py",
+        spec=SPEC[mode], criteria=crit, physics_qa=report,
+        changes=changes)
+    print(f"[QA_TIMING] stage=report_write elapsed_s="
+          f"{time.perf_counter()-report_start:.3f}", flush=True)
+    print(f"[QA_TIMING] stage=total elapsed_s="
+          f"{time.perf_counter()-qa_total_start:.3f}", flush=True)
+    return result

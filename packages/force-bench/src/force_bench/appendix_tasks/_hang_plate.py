@@ -51,6 +51,7 @@ geometry, the joint tracker and the "is it hung" test.
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -490,41 +491,85 @@ def pierce(plate: Plate, bq_row, polyline) -> tuple[float, float]:
 
 def pen_static_fast(qa, body_label, body_local, static_tm, static_center,
                     pair_name, tol=0.0015, n_samples=24):
-    """``RolloutQA.check_penetration_static`` with an exact prefilter (the
-    same idea as hang_keychain's): same 800-vertex subsample, frames and
-    report fields, but vertices outside the static mesh's bounding box are
-    skipped -- their signed distance is negative for a closed mesh and the
-    check only takes a maximum starting at 0.  trimesh's closest-point
-    search on far-away points is what makes the plain version slow on the
-    37k-face board."""
+    """Dispatch static penetration to reference, CPU batch, or Warp CUDA."""
+    backend = getattr(qa, "qa_backend", os.environ.get(
+        "TB_QA_BACKEND", "cpu_fast"))
+    if backend == "reference":
+        print(f"[QA_PROGRESS] backend=reference pair={pair_name}", flush=True)
+        return qa.check_penetration_static(
+            body_label, body_local, static_tm, static_center,
+            pair_name, tol, n_samples)
     static_local = static_tm.copy()
-    static_local.apply_translation(-np.asarray(static_center))
+    center = np.asarray(static_center)
+    static_local.apply_translation(-center)
     lo, hi = static_local.bounds[0] - 1e-6, static_local.bounds[1] + 1e-6
-    pq = trimesh.proximity.ProximityQuery(static_local)
     bi = qa._idx(body_label)
-    va = body_local.vertices
+    va = np.asarray(body_local.vertices)
     if len(va) > 800:
         va = va[np.random.RandomState(0).choice(len(va), 800, replace=False)]
-    va_h = np.hstack([va, np.ones((len(va), 1))])
     frames = np.linspace(0, len(qa.t) - 1, n_samples).astype(int)
-    worst, worst_t = 0.0, None
-    for f in frames:
-        q = qa.body_q[f, bi]
-        T = trimesh.transformations.quaternion_matrix([q[6], q[3], q[4], q[5]])
-        T[:3, 3] = q[:3] - np.asarray(static_center)
-        pts = (T @ va_h.T).T[:, :3]
-        pts = pts[((pts > lo) & (pts < hi)).all(axis=1)]
-        sd = pq.signed_distance(pts) if len(pts) else np.zeros(0)
-        depth = float(sd.max()) if len(sd) else 0.0
-        if depth > worst:
-            worst, worst_t = depth, float(qa.t[f])
-    entry = {"max_depth_mm": round(worst * 1000, 3), "at_t": worst_t,
+    poses = qa.body_q[frames, bi]
+    R = _R_batch_xyzw(poses[:, 3:])
+    points = (np.einsum("fij,vj->fvi", R, va)
+              + (poses[:, :3] - center)[:, None, :])
+    candidates = ((points > lo) & (points < hi)).all(axis=2)
+    depth = np.zeros(points.shape[:2], dtype=float)
+    print(f"[QA_PROGRESS] static pair={pair_name} frames={n_samples} "
+          f"candidates={int(candidates.sum())}", flush=True)
+    if candidates.any():
+        if backend == "warp_cuda":
+            try:
+                from force_bench.qa_gpu import (
+                    WarpMeshDistance, WarpQAStats, validate_target_mesh)
+                validate_target_mesh(static_local, pair_name)
+                stats = getattr(qa, "qa_gpu_stats", None) or WarpQAStats()
+                query = WarpMeshDistance(
+                    static_local, device=getattr(qa, "qa_device", "cuda:0"),
+                    stats=stats)
+                depth[candidates] = query.query(points[candidates])
+                qa.qa_gpu_stats = stats
+            except Exception as error:
+                if not getattr(qa, "qa_gpu_fallback", True):
+                    raise
+                print(f"[QA_FALLBACK] pair={pair_name} reason={error}",
+                      flush=True)
+                return qa.check_penetration_static(
+                    body_label, body_local, static_tm, static_center,
+                    pair_name, tol, n_samples)
+        else:
+            pq = trimesh.proximity.ProximityQuery(static_local)
+            depth[candidates] = pq.signed_distance(points[candidates])
+    frame_depth = depth.max(axis=1) if points.shape[1] else np.zeros(len(frames))
+    j = int(np.argmax(frame_depth)) if len(frame_depth) else 0
+    worst = float(frame_depth[j]) if len(frame_depth) else 0.0
+    entry = {"max_depth_mm": round(worst * 1000, 3),
+             "at_t": float(qa.t[frames[j]]) if worst > 0.0 else None,
              "pass": bool(worst < tol)}
     pen = qa.report["checks"].setdefault(
         "penetration", {"pass": True, "tolerance_mm": tol * 1000, "pairs": {}})
     pen["pairs"][pair_name] = entry
     pen["pass"] = bool(pen["pass"] and entry["pass"])
     qa.report["pass"] &= entry["pass"]
+
+
+def _R_batch_xyzw(q):
+    q = np.asarray(q, dtype=float)
+    norm = np.linalg.norm(q, axis=-1, keepdims=True)
+    if np.any(norm <= np.finfo(float).eps):
+        raise ValueError("zero-length quaternion in rollout")
+    q = q / norm
+    x, y, z, w = np.moveaxis(q, -1, 0)
+    R = np.empty(q.shape[:-1] + (3, 3), dtype=float)
+    R[..., 0, 0] = 1 - 2 * (y*y + z*z)
+    R[..., 0, 1] = 2 * (x*y - z*w)
+    R[..., 0, 2] = 2 * (x*z + y*w)
+    R[..., 1, 0] = 2 * (x*y + z*w)
+    R[..., 1, 1] = 1 - 2 * (x*x + z*z)
+    R[..., 1, 2] = 2 * (y*z - x*w)
+    R[..., 2, 0] = 2 * (x*z - y*w)
+    R[..., 2, 1] = 2 * (y*z + x*w)
+    R[..., 2, 2] = 1 - 2 * (x*x + y*y)
+    return R
 
 
 # ── the shared expert: hover -> thread -> bend -> seat -> release ──────

@@ -41,7 +41,6 @@ from hydrogel.sensor import (
     GelSightConfig,
     HydroelasticGelSight,
     attach_gelsight_pad,
-    make_gel_shape_config,
 )
 from hydrogel.sensor import hydroelastic_object_cfg, winning_hydroelastic_config
 from force_bench.assets import load_tm, make_newton_mesh
